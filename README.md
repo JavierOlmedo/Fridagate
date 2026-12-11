@@ -251,6 +251,12 @@ The workflow signs with the release keystore, stored as two repository secrets (
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
+## ☕ Support
+
+If this project is useful to you, a ⭐ on GitHub helps a lot, and you can also buy me a coffee.
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-javierolmedo-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/javierolmedo)
+
 <div align="center">
   <sub>Built for security researchers, by a security researcher.</sub>
   
