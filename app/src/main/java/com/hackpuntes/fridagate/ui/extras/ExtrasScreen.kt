@@ -7,7 +7,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -30,10 +29,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.ui.components.AppPicker
+import com.hackpuntes.fridagate.ui.components.LoadingOverlay
+import com.hackpuntes.fridagate.ui.components.LogPanel
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ScriptUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ExtrasScreen() {
@@ -50,10 +54,16 @@ fun ExtrasScreen() {
     }
     val isLoading              by viewModel.isLoading.collectAsState()
     val logs                   by viewModel.logs.collectAsState()
-    val isFridaRunning         by viewModel.isFridaRunning.collectAsState()
+    val status                 by viewModel.status.collectAsState()
+    val serverVersion          by viewModel.serverVersion.collectAsState()
     val isFridaInjectInstalled by viewModel.isFridaInjectInstalled.collectAsState()
     val fridaInjectVersion     by viewModel.fridaInjectVersion.collectAsState()
     val installedApps          by viewModel.installedApps.collectAsState()
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshQuietly()
+        onPauseOrDispose { }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -122,9 +132,9 @@ fun ExtrasScreen() {
 
             // ── Environment ────────────────────────────────────────────────────
             EnvironmentCard(
-                isFridaRunning         = isFridaRunning,
                 isFridaInjectInstalled = isFridaInjectInstalled,
                 fridaInjectVersion     = fridaInjectVersion,
+                serverVersion          = serverVersion,
                 isLoading              = isLoading,
                 onRefresh              = { viewModel.refreshStatus() },
                 onDownload             = { viewModel.downloadFridaInject() }
@@ -172,18 +182,15 @@ fun ExtrasScreen() {
 
             // ── Log ────────────────────────────────────────────────────────────
             LogPanel(
-                logs      = logs,
-                onClear   = { viewModel.clearLogs() },
-                onRefresh = { viewModel.refreshStatus() }
+                logs           = logs,
+                height         = 260.dp,
+                onClear        = { viewModel.clearLogs() },
+                refreshEnabled = !isLoading,
+                onRefresh      = { viewModel.refreshStatus() }
             )
         }
 
-        if (isLoading) {
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)),
-                contentAlignment = Alignment.Center
-            ) { CircularProgressIndicator(color = MaterialTheme.colorScheme.primary) }
-        }
+        LoadingOverlay(isLoading = isLoading, status = status)
     }
 }
 
@@ -191,9 +198,9 @@ fun ExtrasScreen() {
 
 @Composable
 private fun EnvironmentCard(
-    isFridaRunning: Boolean,
     isFridaInjectInstalled: Boolean,
     fridaInjectVersion: String?,
+    serverVersion: String?,
     isLoading: Boolean,
     onRefresh: () -> Unit,
     onDownload: () -> Unit
@@ -207,23 +214,23 @@ private fun EnvironmentCard(
             ) {
                 Text("Environment", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 IconButton(onClick = onRefresh, enabled = !isLoading) {
-                    Icon(Icons.Default.Refresh, contentDescription = null)
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                 }
             }
 
-            EnvRow("frida-server",   if (isFridaRunning) "● Running" else "● Stopped", isFridaRunning)
             EnvRow(
                 label    = "frida-inject",
                 value    = if (isFridaInjectInstalled) "● v${fridaInjectVersion ?: "?"}" else "● Not installed",
                 isActive = isFridaInjectInstalled
             )
 
-            if (!isFridaInjectInstalled) {
-                Text(
-                    text  = "Required for on-device launch. Downloaded from GitHub at the same version as frida-server.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Text(
+                text  = "Starts the target app with the scripts loaded. It works on its own: frida-server doesn't have to be running.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            // Nothing to update when it already matches the installed frida-server
+            if (!isFridaInjectInstalled || fridaInjectVersion == null || fridaInjectVersion != serverVersion) {
                 OutlinedButton(
                     onClick  = onDownload,
                     modifier = Modifier.fillMaxWidth(),
@@ -231,7 +238,13 @@ private fun EnvironmentCard(
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Download frida-inject")
+                    Text(
+                        when {
+                            !isFridaInjectInstalled -> "Download frida-inject"
+                            serverVersion != null   -> "Change frida-inject to v$serverVersion"
+                            else                    -> "Update frida-inject"
+                        }
+                    )
                 }
             }
         }
@@ -315,8 +328,14 @@ private fun ScriptRow(
     onDelete: () -> Unit
 ) {
     var showSource by remember { mutableStateOf(false) }
-    val source by remember(showSource) {
-        derivedStateOf { if (showSource) ScriptUtils.readScriptContent(context, script) else "" }
+    // Read in the background: an imported script can be several MB
+    val lines by produceState(emptyList<String>(), showSource, script) {
+        if (showSource) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { ScriptUtils.readScriptContent(context, script).lines() }
+                    .getOrElse { listOf("Could not read the script: ${it.message}") }
+            }
+        }
     }
 
     Column {
@@ -358,52 +377,8 @@ private fun ScriptRow(
                     .padding(10.dp)
             ) {
                 LazyColumn {
-                    items(source.lines()) { line ->
+                    items(lines) { line ->
                         Text(line, color = Color(0xFFFFD700), fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 15.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LogPanel(logs: List<String>, onClear: () -> Unit, onRefresh: () -> Unit) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(logs.size) { if (logs.isNotEmpty()) listState.animateScrollToItem(logs.size - 1) }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Log", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                Row {
-                    TextButton(onClick = onRefresh) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Refresh")
-                    }
-                    TextButton(onClick = onClear) { Text("Clear") }
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(260.dp)
-                    .background(Color(0xFF1A1A1A), MaterialTheme.shapes.small)
-                    .padding(8.dp)
-            ) {
-                if (logs.isEmpty()) {
-                    Text("No logs yet...", color = Color(0xFF666666), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                } else {
-                    LazyColumn(state = listState) {
-                        items(logs) { line ->
-                            Text(line, color = Color(0xFF00FF00), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp)
-                        }
                     }
                 }
             }

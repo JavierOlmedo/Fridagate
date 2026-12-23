@@ -1,12 +1,7 @@
 package com.hackpuntes.fridagate.ui.about
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
-import android.os.Build
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +31,7 @@ import androidx.core.net.toUri
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.BuildConfig
 import com.hackpuntes.fridagate.R
+import com.hackpuntes.fridagate.ui.components.copyToClipboard
 import com.hackpuntes.fridagate.utils.Diagnostics
 
 /**
@@ -211,7 +207,9 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
             sections = diagnostics,
             isRunning = isRunningDiagnostics,
             onRun = viewModel::runDiagnostics,
-            onCopy = { copyToClipboard(context, Diagnostics.format(diagnostics)) }
+            onCopy = {
+                copyToClipboard(context, "Fridagate diagnostics", Diagnostics.format(diagnostics), "Report copied")
+            }
         )
 
         // ── License ───────────────────────────────────────────────────────────
@@ -389,14 +387,5 @@ private fun DiagnosticsCard(
                 }
             }
         }
-    }
-}
-
-/** Puts [text] on the clipboard. Android 13+ confirms it on its own, older versions get a toast. */
-private fun copyToClipboard(context: Context, text: String) {
-    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText("Fridagate diagnostics", text))
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        Toast.makeText(context, "Report copied", Toast.LENGTH_SHORT).show()
     }
 }

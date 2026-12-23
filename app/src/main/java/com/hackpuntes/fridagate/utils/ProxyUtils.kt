@@ -1,6 +1,7 @@
 package com.hackpuntes.fridagate.utils
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -132,18 +133,41 @@ object ProxyUtils {
     /**
      * What the iptables redirect is doing right now.
      * @param targetUid uid of the only redirected app, or null when every app is redirected
+     * @param http      where TCP 80 goes ("ip:port"), or null when inactive
+     * @param https     where TCP 443 goes ("ip:port"), or null when inactive
      */
-    data class RedirectState(val active: Boolean, val targetUid: Int?)
+    data class RedirectState(
+        val active: Boolean,
+        val targetUid: Int? = null,
+        val http: String? = null,
+        val https: String? = null
+    )
 
-    /** Reads the live nat rules to tell whether the redirect is on, and for which app */
+    /** Reads the live nat rules to tell whether the redirect is on, for which app and to where */
     suspend fun redirectState(): RedirectState = withContext(Dispatchers.IO) {
         val rules = RootUtils.exec("$IPT -t nat -S")
-        if (!rules.isSuccess) {
-            RedirectState(active = false, targetUid = null)
-        } else {
-            RedirectState(isRedirectActive(rules.stdout), redirectTargetUid(rules.stdout))
-        }
+        if (rules.isSuccess) parseRedirectState(rules.stdout) else RedirectState(active = false)
     }
+
+    /** Parses "iptables -t nat -S" output */
+    internal fun parseRedirectState(natRules: String): RedirectState {
+        if (!isRedirectActive(natRules)) return RedirectState(active = false)
+        return RedirectState(
+            active = true,
+            targetUid = redirectTargetUid(natRules),
+            http = redirectDestination(natRules, 80),
+            https = redirectDestination(natRules, 443)
+        )
+    }
+
+    /** Where our DNAT rules (or those of Fridagate 1.0.x) send TCP [port], as "ip:port" */
+    private fun redirectDestination(natRules: String, port: Int): String? =
+        natRules.lines()
+            .map { it.trim() }
+            .filter { it.startsWith("-A $CHAIN_NAT_OUT ") || LEGACY_DNAT_RULE.containsMatchIn(it) }
+            .firstNotNullOfOrNull { DESTINATION.find(it)?.takeIf { rule -> rule.groupValues[1] == "$port" }?.groupValues?.get(2) }
+
+    private val DESTINATION = Regex("--dport (\\d+) .*-j DNAT --to-destination (\\S+)")
 
     /** uid in the owner match of our DNAT rules, or null when they apply to every app */
     internal fun redirectTargetUid(natRules: String): Int? =
@@ -233,12 +257,16 @@ object ProxyUtils {
         appendLine("$IPT -t nat -F $CHAIN_NAT_POST 2>/dev/null; $IPT -t nat -X $CHAIN_NAT_POST 2>/dev/null")
         appendLine("$IPT -F $CHAIN_FILTER 2>/dev/null; $IPT -X $CHAIN_FILTER 2>/dev/null")
         appendLine("$IP6T -F $CHAIN_FILTER 2>/dev/null; $IP6T -X $CHAIN_FILTER 2>/dev/null")
-        // Rules left by Fridagate 1.0.x, which wrote straight into the built-in chains
+        // Rules left by Fridagate 1.0.x, which wrote straight into the built-in chains. Its
+        // MASQUERADE has nothing that tells it apart from another app's, so it is only removed
+        // when the DNAT rules that came with it are there.
         appendLine(
-            "$IPT -t nat -S OUTPUT 2>/dev/null | grep -E '^-A OUTPUT -p tcp (-m tcp )?--dport (80|443) -j DNAT' " +
-                "| sed 's/^-A /-D /' | while read -r rule; do $IPT -t nat \$rule; done"
+            "legacy=\$($IPT -t nat -S OUTPUT 2>/dev/null | grep -E '^-A OUTPUT -p tcp (-m tcp )?--dport (80|443) -j DNAT')"
         )
-        appendLine("while $IPT -t nat -D POSTROUTING -j MASQUERADE 2>/dev/null; do :; done")
+        appendLine("if [ -n \"\$legacy\" ]; then")
+        appendLine("  echo \"\$legacy\" | sed 's/^-A /-D /' | while read -r rule; do $IPT -t nat \$rule; done")
+        appendLine("  while $IPT -t nat -D POSTROUTING -j MASQUERADE 2>/dev/null; do :; done")
+        appendLine("fi")
         appendLine("true")
     }
 
@@ -257,22 +285,41 @@ object ProxyUtils {
 
     /**
      * Removes the Android global HTTP proxy.
-     * Both ":0" and delete are used because Android versions behave differently.
+     *
+     * ":0" makes Android drop the proxy now, and it answers by updating its own copy
+     * (global_http_proxy_host / _port), which it loads again after a reboot. That happens in
+     * the background, so the result is checked for a moment before forcing it.
      */
     suspend fun clearSystemProxy(): Boolean = withContext(Dispatchers.IO) {
+        RootUtils.exec("settings put global http_proxy :0; settings delete global http_proxy")
+        repeat(5) {
+            if (getSystemProxy() == null) return@withContext true
+            delay(200)
+        }
         RootUtils.exec(
-            "settings put global http_proxy :0; settings delete global http_proxy; " +
-                // global_http_proxy persists across reboots on Android 8+; clear it too
-                "settings put global global_http_proxy :0; settings delete global global_http_proxy"
+            "for key in http_proxy global_http_proxy_host global_http_proxy_port; do settings delete global \$key; done"
         )
         getSystemProxy() == null
     }
 
     /** The current system proxy as "IP:PORT", or null if none is set */
     suspend fun getSystemProxy(): String? = withContext(Dispatchers.IO) {
-        val result = RootUtils.exec("settings get global http_proxy")
-        val value = result.stdout.trim()
-        if (!result.isSuccess || value.isEmpty() || value == "null" || value == ":0") null else value
+        val result = RootUtils.exec(
+            "for key in http_proxy global_http_proxy_host global_http_proxy_port; do settings get global \$key; done"
+        )
+        if (result.isSuccess) parseSystemProxy(result.stdout) else null
+    }
+
+    /** Parses the values of http_proxy, global_http_proxy_host and global_http_proxy_port, one per line */
+    internal fun parseSystemProxy(settings: String): String? {
+        val (proxy, host, port) = settings.lines().map { it.trim() }
+            .map { if (it == "null" || it == ":0") "" else it }
+            .let { List(3) { index -> it.getOrElse(index) { "" } } }
+        return when {
+            proxy.isNotEmpty() -> proxy
+            host.isNotEmpty() -> "$host:$port"
+            else -> null
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -284,6 +331,8 @@ object ProxyUtils {
      * Kept generic on purpose, so Caido or mitmproxy listeners also count.
      */
     suspend fun isBurpReachable(ip: String, port: Int, timeoutMs: Int = 2000): Boolean {
+        // An empty host would mean this device itself
+        if (!InputValidator.isValidIpv4(ip) || !InputValidator.isValidPort(port)) return false
         return withContext(Dispatchers.IO) {
             try {
                 Socket().use { socket ->

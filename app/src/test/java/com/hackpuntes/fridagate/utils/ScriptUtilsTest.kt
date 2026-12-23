@@ -38,4 +38,30 @@ class ScriptUtilsTest {
         assertTrue(ScriptUtils.SCRIPTS.isNotEmpty())
         assertFalse(ScriptUtils.SCRIPTS.any { it.isCustom })
     }
+
+    @Test
+    fun bundleRunsEachScriptOnItsOwn() {
+        val bundle = ScriptUtils.buildBundle(
+            prelude = "// PRELUDE",
+            javaBridge = "// BRIDGE",
+            sources = listOf("a.js" to "let x = \"it's\";", "b.js" to "let x = 1;\n// no newline at the end")
+        )
+        val prelude = bundle.indexOf("// PRELUDE")
+        val bridge = bundle.indexOf("// BRIDGE")
+        val a = bundle.indexOf("Script.evaluate('/' + \"a.js\"")
+        val b = bundle.indexOf("Script.evaluate('/' + \"b.js\"")
+        assertTrue(bundle, prelude in 0..<bridge && bridge < a && a < b)
+        // The bridge is only for runtimes without Java (Frida 17)
+        assertTrue(bundle, bundle.substring(prelude, bridge).contains("if (!('Java' in globalThis))"))
+        // The sources travel as string literals: a quote or a last comment can't break the bundle
+        assertFalse(bundle, bundle.contains("let x = \"it's\";"))
+        assertTrue(bundle, bundle.contains("// no newline at the end\\n})()"))
+        assertEquals(2, Regex("catch \\(e\\)").findAll(bundle).count())
+    }
+
+    @Test
+    fun recognisesFridaCompileBundles() {
+        assertTrue(ScriptUtils.isCompiledBundle("\uD83D\uDCE6\n1234 /index.js\n\u2704\n"))
+        assertFalse(ScriptUtils.isCompiledBundle("Java.perform(() => {});"))
+    }
 }

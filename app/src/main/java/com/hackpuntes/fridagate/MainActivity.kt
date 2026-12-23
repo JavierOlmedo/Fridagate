@@ -1,7 +1,9 @@
 package com.hackpuntes.fridagate
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,18 +19,21 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.hackpuntes.fridagate.data.AppPreferences
 import com.hackpuntes.fridagate.ui.about.AboutScreen
 import com.hackpuntes.fridagate.ui.dashboard.DashboardScreen
 import com.hackpuntes.fridagate.ui.extras.ExtrasScreen
 import com.hackpuntes.fridagate.ui.frida.FridaScreen
 import com.hackpuntes.fridagate.ui.proxy.ProxyScreen
 import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import kotlinx.coroutines.launch
 
 /**
  * MainActivity - The single Activity that hosts the entire app.
@@ -43,25 +48,35 @@ import com.hackpuntes.fridagate.ui.theme.FridagateTheme
  *      └── FridagateApp (Scaffold with BottomNavigationBar)
  *          ├── DashboardScreen  (tab: Home)
  *          ├── FridaScreen      (tab: Frida)
- *          └── ProxyScreen      (tab: Proxy)
+ *          ├── ProxyScreen      (tab: Proxy)
+ *          ├── ExtrasScreen     (tab: Extras)
+ *          └── AboutScreen      (tab: About)
  */
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // enableEdgeToEdge makes the app draw behind the system status bar and navigation bar
-        // giving a more immersive, modern look
         enableEdgeToEdge()
+
+        val preferences = AppPreferences(applicationContext)
 
         // setContent replaces the traditional setContentView(R.layout.activity_main)
         // Everything inside this block is Compose UI
         setContent {
-            var isDarkTheme by remember { mutableStateOf(true) }
+            // null until the saved theme is read: nothing is drawn, so it never flashes the wrong one
+            val isDarkTheme = preferences.darkTheme.collectAsState(initial = null).value ?: return@setContent
+
+            // The app draws behind the system bars. Their icons follow the app's theme and not
+            // the system's: with a light system they were dark on our dark bar, impossible to see.
+            LaunchedEffect(isDarkTheme) {
+                val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { isDarkTheme }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+
             FridagateTheme(darkTheme = isDarkTheme) {
                 FridagateApp(
                     isDarkTheme    = isDarkTheme,
-                    onToggleTheme  = { isDarkTheme = !isDarkTheme }
+                    onToggleTheme  = { lifecycleScope.launch { preferences.saveDarkTheme(!isDarkTheme) } }
                 )
             }
         }
@@ -119,7 +134,7 @@ fun FridagateApp(isDarkTheme: Boolean = true, onToggleTheme: () -> Unit = {}) {
     // rememberNavController creates a NavController that survives recompositions
     val navController = rememberNavController()
 
-    // Define the three tabs
+    // One entry per tab
     val navItems = listOf(
         BottomNavItem(Routes.DASHBOARD, "Dashboard", Icons.Default.Home),
         BottomNavItem(Routes.FRIDA,     "Frida",     Icons.Default.Star),

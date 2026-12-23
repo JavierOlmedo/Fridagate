@@ -1,29 +1,43 @@
 package com.hackpuntes.fridagate.utils
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 
 /**
  * FridaInjectUtils - Manages the frida-inject binary and on-device script injection.
  *
- * frida-inject is a compiled C binary from the Frida project that runs directly
- * on Android — no Python, no connected PC required.
- *
- * It connects to the local frida-server (must be running at 127.0.0.1:27042)
- * and asks it to spawn or attach to the target app.
- *
- * Download URL pattern:
- *   https://github.com/frida/frida/releases/download/<ver>/frida-inject-<ver>-android-<arch>.xz
+ * frida-inject is a standalone binary from the Frida project that runs directly on Android:
+ * no Python and no connected PC. It carries its own copy of Frida, so it doesn't need
+ * frida-server.
  */
 object FridaInjectUtils {
 
     const val INJECT_BINARY_PATH = "/data/local/tmp/frida-inject"
     private const val INJECT_VERSION_FILE = "/data/local/tmp/frida-inject-version.txt"
 
+    // The selected scripts joined into one file: frida-inject takes a single script
+    private const val INJECT_SCRIPT = "/data/local/tmp/fridagate_combined.js"
+
     // frida-inject writes its output here so we can read it back for logging
     private const val INJECT_LOG = "/data/local/tmp/fridagate_inject.log"
+
+    // Last line of INJECT_LOG, followed by the exit code of frida-inject
+    private const val EXIT_MARK = "fridagate-exit:"
+
+    /** logcat tag of the scripts' output, set in assets/frida/prelude.js */
+    private const val SCRIPT_TAG = "FridagateJS"
+
+    /** Spawning is slow on old phones: Frida itself waits up to 20 seconds for the app */
+    private const val INJECT_TIMEOUT_MS = 30_000L
+
+    /** Script lines shown in the UI after a launch */
+    private const val MAX_SCRIPT_LINES = 40
 
     // -------------------------------------------------------------------------
     // Status checks
@@ -42,32 +56,25 @@ object FridaInjectUtils {
     // Download and installation
     // -------------------------------------------------------------------------
 
-    suspend fun downloadAndInstall(context: Context, version: String): Boolean =
+    /**
+     * Downloads frida-inject for this device and installs it.
+     *
+     * @param onProgress Called with the percentage downloaded
+     * @return null on success, or the reason it failed
+     */
+    suspend fun downloadAndInstall(context: Context, version: String, onProgress: (Int) -> Unit = {}): String? =
         withContext(Dispatchers.IO) {
             try {
-                // The version ends up in a URL and in a shell command
-                if (!FridaUtils.isValidVersionFormat(version)) return@withContext false
-                val arch = FridaUtils.getDeviceArchitecture()
-                val url  = "https://github.com/frida/frida/releases/download/$version/" +
-                           "frida-inject-$version-android-$arch.xz"
-
-                // Reuse FridaUtils download — it decompresses .xz and saves as filesDir/frida-server
-                val downloaded = FridaUtils.downloadFridaServerFromUrl(context, url)
-                    ?: return@withContext false
-
-                val injectFile = File(context.filesDir, "frida-inject")
-                downloaded.renameTo(injectFile)
-                injectFile.setExecutable(true)
-
-                val install = RootUtils.exec(
-                    "cp ${ShellUtils.quote(injectFile.absolutePath)} $INJECT_BINARY_PATH" +
-                        " && chmod 755 $INJECT_BINARY_PATH" +
-                        " && printf '%s\\n' ${ShellUtils.quote(version)} > $INJECT_VERSION_FILE"
-                )
-
-                try { injectFile.delete() } catch (_: Exception) {}
-                install.isSuccess && isFridaInjectInstalled()
-            } catch (e: Exception) { false }
+                val asset = FridaUtils.findAsset(FridaUtils.INJECT, version, FridaUtils.getDeviceArchitecture())
+                val file = FridaUtils.download(context, asset, onProgress)
+                try {
+                    FridaUtils.installBinary(file, INJECT_BINARY_PATH, version, INJECT_VERSION_FILE)
+                } finally {
+                    file.delete()
+                }
+            } catch (e: IOException) {
+                e.message ?: e.toString()
+            }
         }
 
     // -------------------------------------------------------------------------
@@ -75,164 +82,207 @@ object FridaInjectUtils {
     // -------------------------------------------------------------------------
 
     /**
-     * Spawns the target app with one or more scripts injected from the first instruction.
+     * Restarts the target app with the scripts loaded before its own code runs.
      *
-     * Flow:
-     *  1. Save all scripts to /data/local/tmp/
-     *  2. If more than one script: concatenate them into a single temp file
-     *     (frida-inject takes exactly one script argument)
-     *  3. Kill any existing instance of the target app
-     *  4. Run: frida-inject -f <package> <script> and capture real output
-     *  5. Read the log to report success/error
+     *  1. Join the scripts into one file (ScriptUtils.bundleFor)
+     *  2. Stop the app and run: frida-inject -f <package> -s <script> -e
+     *  3. If it can't spawn the app, open it normally and attach to its PID
+     *  4. Report what the scripts print during the first seconds
      *
-     * @param context     Android context (to read scripts from assets)
-     * @param scripts     Enabled bypass scripts (1 or more)
-     * @param packageName Target app package
-     * @return List of log lines to show in the UI
+     * @param server Name and port of frida-server, which may have to be stopped meanwhile
+     * @param log    Receives every line for the UI as it happens
      */
     suspend fun launchWithScripts(
         context: Context,
         scripts: List<ScriptUtils.BypassScript>,
-        packageName: String
-    ): List<String> = withContext(Dispatchers.IO) {
-        val lines = mutableListOf<String>()
+        packageName: String,
+        server: FridaServerConfig,
+        log: (String) -> Unit
+    ): Unit = withContext(Dispatchers.IO) {
         if (!InputValidator.isValidPackageName(packageName)) {
-            return@withContext listOf("ERROR: '$packageName' is not a valid package name")
+            log("ERROR: '$packageName' is not a valid package name")
+            return@withContext
         }
         val pkg = ShellUtils.quote(packageName)
-
         try {
-            // Step 1: save scripts and build the path to pass to frida-inject
-            val scriptPath = if (scripts.size == 1) {
-                val path = ScriptUtils.saveScriptToDevice(context, scripts.first())
-                    ?: return@withContext listOf("ERROR: Could not save script — check root access")
-                lines += "Saved ${scripts.first().fileName} → $path"
-                path
-            } else {
-                // Multiple scripts: concatenate into one temp file
-                val combined = buildString {
-                    scripts.forEach { s ->
-                        appendLine("// ── ${s.fileName} ──")
-                        appendLine(ScriptUtils.readScriptContent(context, s))
-                        appendLine()
-                    }
-                }
-                val tmpFile = File(context.filesDir, "fridagate_combined.js")
-                tmpFile.writeText(combined)
-                val dest = "/data/local/tmp/fridagate_combined.js"
-                val copy = RootUtils.exec("cp ${ShellUtils.quote(tmpFile.absolutePath)} $dest && chmod 644 $dest")
-                tmpFile.delete()
-                if (!copy.isSuccess) {
-                    return@withContext listOf("ERROR: Could not save combined script: ${copy.errorMessage}")
-                }
-                scripts.forEach { lines += "Saved ${it.fileName}" }
-                lines += "Combined into fridagate_combined.js"
-                dest
+            saveScript(context, scripts)?.let { reason ->
+                log("ERROR: Could not save the scripts: $reason")
+                return@withContext
             }
+            // logcat keeps the output of earlier launches: only read from here on
+            val startedAt = RootUtils.exec("date '+%m-%d %H:%M:%S.000'").stdout.trim()
 
-            // Step 2: kill existing instance
             RootUtils.exec("am force-stop $pkg")
-            Thread.sleep(600)
-            lines += "Stopped $packageName"
+            delay(600)
+            log("Stopped $packageName, starting it with frida-inject...")
 
-            // Step 3: clear previous log
-            RootUtils.exec("rm -f $INJECT_LOG")
-
-            // Step 4: spawn with frida-inject in its own independent su process.
-            //
-            // WHY NOT RootUtils.exec():
-            //   RootUtils keeps a persistent su shell. Backgrounding frida-inject (&) inside
-            //   that shell makes it a child job — it can receive SIGHUP when the shell resets
-            //   state, and job-control semantics vary by Android shell implementation.
-            //
-            // WHY Runtime.exec() directly:
-            //   Creates a brand-new su process whose sole child is frida-inject.
-            //   No persistent shell in between, no job-control issues.
-            //   We don't call waitFor() so it runs for the lifetime of the target app.
-            //
-            // frida-inject --eternalize: keep the script alive even after frida-inject exits
-            val injectCmd = "$INJECT_BINARY_PATH -f $pkg -s ${ShellUtils.quote(scriptPath)} -e > $INJECT_LOG 2>&1 &"
-            try {
-                Runtime.getRuntime().exec(arrayOf("su", "-c", injectCmd))
-                // Intentionally no waitFor() — frida-inject stays attached to the target process
-            } catch (e: Exception) {
-                lines += "ERROR launching frida-inject: ${e.message}"
-                return@withContext lines
-            }
-
-            // Step 5: wait for frida-inject to spawn and inject, then read output
-            Thread.sleep(4000)
-            val injectLog = RootUtils.exec("cat $INJECT_LOG").stdout.trim()
-
-            if (injectLog.isNotEmpty()) {
-                lines += "frida-inject output:"
-                injectLog.lines().filter { it.isNotBlank() }.forEach { lines += "  $it" }
-            }
-
-            // Step 6: verify the app is running
-            val pid = findProcessId(packageName)
-            if (pid != null) {
-                lines += "✓ $packageName is running (PID $pid)"
-            } else {
-                lines += "Process not found — trying attach fallback..."
-                lines += attachByName(packageName, scriptPath)
-            }
-
-        } catch (e: Exception) {
-            lines += "ERROR: ${e.message}"
-        }
-
-        lines
-    }
-
-    /**
-     * Fallback: launch via monkey then attach by process name.
-     * Used when frida-inject -f does not spawn the app.
-     */
-    private suspend fun attachByName(packageName: String, scriptPath: String): String {
-        return withContext(Dispatchers.IO) {
-            try {
-                val pkg = ShellUtils.quote(packageName)
-                RootUtils.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
-                Thread.sleep(1000)
-
-                RootUtils.exec("rm -f $INJECT_LOG")
-                val attachCmd = "$INJECT_BINARY_PATH -n $pkg -s ${ShellUtils.quote(scriptPath)} -e > $INJECT_LOG 2>&1 &"
-                Runtime.getRuntime().exec(arrayOf("su", "-c", attachCmd))
-                Thread.sleep(2500)
-
-                val log = RootUtils.exec("cat $INJECT_LOG").stdout.trim()
-                val pid = findProcessId(packageName)
-
-                buildString {
-                    if (pid != null) append("✓ Attached to $packageName (PID $pid)")
-                    else append("Could not find process — is frida-server running?")
-                    if (log.isNotEmpty()) append(" | frida-inject: $log")
+            var attempt = withoutServer(server, log) { inject("-f $pkg") }
+            if (attempt.failed) {
+                log("frida-inject could not start the app: ${attempt.message}")
+                log("Opening it normally and attaching to it...")
+                val pid = openApp(packageName)
+                if (pid == null) {
+                    log("ERROR: $packageName did not start. Is it installed, and does it have a launcher icon?")
+                    return@withContext
                 }
-            } catch (e: Exception) {
-                "ERROR (fallback): ${e.message}"
+                attempt = inject("-p $pid")
+                if (attempt.failed) {
+                    log("ERROR: frida-inject could not attach either: ${attempt.message}")
+                    return@withContext
+                }
+                log("Attached to PID $pid. Checks done while the app was starting may have run before the scripts.")
+            }
+            if (attempt.exitCode == null) {
+                log("WARNING: frida-inject has not finished after ${INJECT_TIMEOUT_MS / 1000} s")
+            }
+
+            // Give the app time to run into the first hooks
+            delay(2500)
+            report(packageName, startedAt, attempt, log)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("ERROR: ${e.message ?: e}")
+        }
+    }
+
+    /**
+     * Runs [spawn] with frida-server stopped if both can't be there at the same time, and
+     * starts the server again afterwards with the same flags.
+     */
+    private suspend fun withoutServer(
+        server: FridaServerConfig,
+        log: (String) -> Unit,
+        spawn: suspend () -> Attempt
+    ): Attempt {
+        val flags = if (conflictsWithServer(getInstalledVersion())) FridaUtils.runningServerFlags(server) else null
+        if (flags == null) return spawn()
+
+        log("Stopping frida-server for a moment: Frida 16 can't start an app from two places")
+        FridaUtils.stopFridaServer(server)
+        try {
+            return spawn()
+        } finally {
+            // Also when the launch is cancelled: the server was running before it
+            withContext(NonCancellable) {
+                val error = FridaUtils.startFridaServer(server, flags).error
+                log(if (error == null) "frida-server is running again" else "WARNING: Could not start frida-server again: $error")
             }
         }
     }
 
     /**
-     * Tries to find the PID of the target app using several methods,
-     * since not all Android versions have `pidof`.
+     * Up to Frida 16, frida-inject and frida-server get in each other's way when starting an
+     * app: with the server running, frida-inject ends in "Unexpectedly timed out while waiting
+     * for app to launch" (seen with 16.7.19). With 17.32.2 both work at the same time.
      */
-    private fun findProcessId(packageName: String): String? {
+    internal fun conflictsWithServer(injectVersion: String?): Boolean =
+        injectVersion?.substringBefore('.')?.toIntOrNull()?.let { it < 17 } ?: false
+
+    /** Writes the bundle where frida-inject can read it. Returns null, or the reason it failed. */
+    private fun saveScript(context: Context, scripts: List<ScriptUtils.BypassScript>): String? {
+        val staged = File(context.cacheDir, "fridagate_combined.js")
+        try {
+            staged.writeText(ScriptUtils.bundleFor(context, scripts))
+            val copy = RootUtils.exec(
+                "cp ${ShellUtils.quote(staged.absolutePath)} $INJECT_SCRIPT && chmod 644 $INJECT_SCRIPT"
+            )
+            return if (copy.isSuccess) null else copy.errorMessage
+        } finally {
+            staged.delete()
+        }
+    }
+
+    /**
+     * One run of frida-inject.
+     *
+     * @param exitCode null if it was still running when the time ran out
+     * @param output   what it printed
+     */
+    private data class Attempt(val exitCode: Int?, val output: List<String>) {
+        val failed: Boolean get() = exitCode != null && exitCode != 0
+        val message: String get() = output.joinToString(" ").ifEmpty { "exit code $exitCode" }
+    }
+
+    /**
+     * Runs frida-inject with [target] ("-f package" or "-p pid") and waits for it.
+     *
+     * It gets its own su process instead of RootUtils' shared shell: as a background job there
+     * it could receive a SIGHUP when that shell is reset, and waiting for it in the foreground
+     * would block every other root command meanwhile.
+     *
+     * -e (--eternalize) keeps the scripts loaded in the app after frida-inject exits.
+     */
+    private suspend fun inject(target: String): Attempt {
+        RootUtils.exec("rm -f $INJECT_LOG")
+        val command = "( $INJECT_BINARY_PATH $target -s $INJECT_SCRIPT -e; echo \"$EXIT_MARK\$?\" ) > $INJECT_LOG 2>&1 &"
+        Runtime.getRuntime().exec(arrayOf("su", "-c", command))
+
+        val deadline = System.nanoTime() + INJECT_TIMEOUT_MS * 1_000_000
+        while (true) {
+            delay(300)
+            val attempt = parseInjectLog(RootUtils.exec("cat $INJECT_LOG").stdout)
+            if (attempt.exitCode != null || System.nanoTime() > deadline) return attempt
+        }
+    }
+
+    private fun parseInjectLog(text: String): Attempt {
+        val colors = Regex("\u001B\\[[0-9;]*m")
+        val (marks, output) = text.lines().map { it.replace(colors, "").trim() }.filter { it.isNotEmpty() }
+            .partition { it.startsWith(EXIT_MARK) }
+        return Attempt(marks.lastOrNull()?.removePrefix(EXIT_MARK)?.toIntOrNull(), output)
+    }
+
+    /** Opens the app as the launcher would. Returns its PID, or null if it didn't start. */
+    private suspend fun openApp(packageName: String): String? {
         val pkg = ShellUtils.quote(packageName)
-
-        // Try pidof first (modern Android)
-        val pid = RootUtils.exec("pidof $pkg").stdout.trim()
-        if (pid.isNotEmpty() && pid.all { it.isDigit() || it == ' ' }) return pid
-
-        // Fall back to ps
-        val ps = RootUtils.exec("ps -A | grep -F -- $pkg").stdout
-        if (ps.isNotEmpty() && !ps.contains("grep")) {
-            // ps output: USER PID PPID ...
-            val parts = ps.trim().split("\\s+".toRegex())
-            if (parts.size > 1) return parts[1]
+        // A failed spawn can leave the app stopped at its first instruction
+        RootUtils.exec("am force-stop $pkg")
+        RootUtils.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+        repeat(10) {
+            delay(500)
+            findProcessId(packageName)?.let { return it }
         }
         return null
     }
+
+    private fun report(packageName: String, startedAt: String, attempt: Attempt, log: (String) -> Unit) {
+        val pid = findProcessId(packageName)
+        val onlyThisApp = pid?.let { " --pid=$it" }.orEmpty()
+        val logcat = RootUtils.exec(
+            "logcat -d -v tag -t ${ShellUtils.quote(startedAt)}$onlyThisApp -s $SCRIPT_TAG:V"
+        )
+        // frida-inject also prints what the scripts write while loading, but logcat has it all
+        val lines = parseScriptOutput(logcat.stdout)
+            .ifEmpty { attempt.output.map { ScriptLine(it, isError = "\"type\":\"error\"" in it) } }
+
+        if (lines.isNotEmpty()) {
+            log("Script output:")
+            if (lines.size > MAX_SCRIPT_LINES) log("  (${lines.size - MAX_SCRIPT_LINES} earlier lines left out)")
+            lines.takeLast(MAX_SCRIPT_LINES).forEach { log("  ${it.text}") }
+        }
+        when {
+            pid == null -> log(
+                "ERROR: $packageName closed right after the injection. It may have detected Frida, or a script broke it"
+            )
+            lines.any { it.isError } -> log("WARNING: $packageName is running (PID $pid), but a script reported an error")
+            else -> log("✓ $packageName is running with the scripts loaded (PID $pid)")
+        }
+    }
+
+    internal data class ScriptLine(val text: String, val isError: Boolean)
+
+    /** Reads "logcat -v tag" lines: I/FridagateJS: text. Skips logcat's own separators. */
+    internal fun parseScriptOutput(logcat: String): List<ScriptLine> {
+        val format = Regex("^([VDIWEF])/$SCRIPT_TAG\\s*: ?(.*)$")
+        return logcat.lines().mapNotNull { line ->
+            format.find(line.trimEnd('\r'))?.let { ScriptLine(it.groupValues[2], isError = it.groupValues[1] in "EF") }
+        }
+    }
+
+    /** PID of the app's main process, or null if it isn't running */
+    private fun findProcessId(packageName: String): String? =
+        RootUtils.exec("pidof ${ShellUtils.quote(packageName)}").stdout.trim()
+            .substringBefore(' ')
+            .takeIf { pid -> pid.isNotEmpty() && pid.all { it.isDigit() } }
 }

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.Fridagate" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Fridagate" parent="android:Theme.Material.NoActionBar">
+        <!-- Shown for a moment before Compose draws: the background of the dark theme -->
+        <item name="android:windowBackground">#080D18</item>
+    </style>
 </resources>

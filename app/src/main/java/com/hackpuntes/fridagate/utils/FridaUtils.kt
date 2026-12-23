@@ -6,16 +6,23 @@ import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.google.gson.stream.JsonReader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.tukaani.xz.XZInputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.Reader
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
 
 /**
  * FridaUtils - All logic related to the Frida server binary.
@@ -26,8 +33,9 @@ import java.util.zip.ZipInputStream
  *
  * Responsibilities:
  *  - Fetch available Frida releases from the GitHub API
- *  - Download the correct binary for the device architecture (.xz or .zip)
- *  - Decompress and install the binary to /data/local/tmp/frida-server
+ *  - Download, check and decompress the binaries for the device architecture
+ *    (frida-server, and frida-inject for the Extras tab)
+ *  - Install them to /data/local/tmp/
  *  - Start / stop the frida-server process via root commands
  *  - Check if frida-server is installed or running
  *
@@ -43,18 +51,25 @@ object FridaUtils {
     // This lets us display which version is installed without running frida-server
     private const val FRIDA_VERSION_FILE = "/data/local/tmp/frida-version.txt"
 
-    // GitHub API endpoint that returns all Frida releases as JSON
+    // frida-server's output, read back to explain why it didn't start
+    private const val SERVER_LOG_DIR = "/data/local/tmp/fridagate"
+    private const val SERVER_LOG = "$SERVER_LOG_DIR/server.log"
+
+    // GitHub API endpoint that returns the Frida releases as JSON
     private const val FRIDA_GITHUB_API = "https://api.github.com/repos/frida/frida/releases"
+    private const val FRIDA_DOWNLOADS = "https://github.com/frida/frida/releases/download"
+
+    /** Name of the server binary in Frida's releases */
+    const val SERVER = "frida-server"
+
+    /** Name of the standalone injector in Frida's releases */
+    const val INJECT = "frida-inject"
 
     // -------------------------------------------------------------------------
-    // Data classes — these represent the structure of the JSON we receive
-    // from the GitHub API. Gson maps JSON fields to these Kotlin properties.
+    // Data classes
     // -------------------------------------------------------------------------
 
-    /**
-     * Represents one Frida release (e.g., version 16.7.0 released on 2024-01-15).
-     * This is our internal model — cleaned up from the raw GitHub response.
-     */
+    /** One Frida release with its Android binaries */
     data class FridaRelease(
         val version: String,       // e.g. "16.7.0"
         val releaseDate: String,   // e.g. "2024-01-15"
@@ -62,202 +77,164 @@ object FridaUtils {
     )
 
     /**
-     * Represents one downloadable file within a release.
-     * Each release has multiple assets for different architectures (arm, arm64, x86, x86_64).
+     * One downloadable Android binary.
+     *
+     * @param tool   [SERVER] or [INJECT]
+     * @param sha256 Checksum published by GitHub, or null when it has none (releases
+     *               older than mid 2025)
      */
     data class FridaAsset(
-        val name: String,          // e.g. "frida-server-16.7.0-android-arm64.xz"
-        val downloadUrl: String,   // Direct download URL
+        val tool: String,
         val architecture: String,  // e.g. "arm64"
-        val size: Long             // File size in bytes
+        val downloadUrl: String,
+        val sha256: String? = null
     )
 
     /**
-     * Raw GitHub API response for one release.
-     * @SerializedName maps the JSON field name (snake_case) to our Kotlin property (camelCase).
+     * Raw GitHub API response for one release. Gson fills these classes by reflection and
+     * ignores Kotlin's null safety, so what the API may leave out is nullable.
      */
     data class GithubRelease(
-        @SerializedName("tag_name") val tagName: String,         // e.g. "16.7.0"
-        @SerializedName("published_at") val publishedAt: String, // e.g. "2024-01-15T10:00:00Z"
-        @SerializedName("assets") val assets: List<GithubAsset>
+        @SerializedName("tag_name") val tagName: String?,         // e.g. "16.7.0"
+        @SerializedName("published_at") val publishedAt: String?, // e.g. "2024-01-15T10:00:00Z"
+        @SerializedName("assets") val assets: List<GithubAsset>?
     )
 
-    /**
-     * Raw GitHub API response for one asset (downloadable file).
-     */
+    /** Raw GitHub API response for one asset (downloadable file) */
     data class GithubAsset(
-        @SerializedName("name") val name: String,
-        @SerializedName("browser_download_url") val browserDownloadUrl: String,
-        @SerializedName("size") val size: Long
+        @SerializedName("name") val name: String?,
+        @SerializedName("browser_download_url") val browserDownloadUrl: String?,
+        @SerializedName("digest") val digest: String?             // e.g. "sha256:9f86d0..."
     )
 
     // -------------------------------------------------------------------------
-    // Network functions
+    // GitHub releases
     // -------------------------------------------------------------------------
 
     /**
-     * Fetches all available Frida releases from the GitHub API.
-     *
-     * Uses JsonReader for streaming JSON parsing — this is memory-efficient
-     * because it processes one release at a time instead of loading the entire
-     * JSON response into memory (releases list can be very large).
-     *
-     * @return List of FridaRelease objects, or empty list if the request fails
+     * Client for GitHub. It connects directly and only uses the system proxy if that fails:
+     * the system proxy is usually the interception proxy, and it may be off. The iptables
+     * mode also leaves Fridagate's own traffic out.
      */
-    suspend fun getAvailableFridaReleases(): List<FridaRelease> {
-        // withContext(Dispatchers.IO) moves execution to a background thread
-        // Any network or file I/O MUST run here, never on the main/UI thread
-        return withContext(Dispatchers.IO) {
-            try {
-                // Build the HTTP client with timeouts to avoid hanging forever
-                val client = OkHttpClient.Builder()
-                    .connectTimeout(30, TimeUnit.SECONDS) // Time to establish connection
-                    .readTimeout(30, TimeUnit.SECONDS)    // Time to receive data
-                    .build()
+    private val http: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .proxySelector(DirectFirst)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 
-                // Build the HTTP GET request
-                val request = Request.Builder()
-                    .url(FRIDA_GITHUB_API)
-                    // GitHub recommends this header to get a stable API response format
-                    .header("Accept", "application/vnd.github.v3+json")
-                    .build()
+    private object DirectFirst : ProxySelector() {
+        override fun select(uri: URI?): List<Proxy> {
+            val system = uri?.let { getDefault()?.select(it) }.orEmpty()
+            return listOf(Proxy.NO_PROXY) + system.filter { it.type() != Proxy.Type.DIRECT }
+        }
 
-                val releases = mutableListOf<FridaRelease>()
-                val gson = Gson()
+        override fun connectFailed(uri: URI?, address: SocketAddress?, error: IOException?) = Unit
+    }
 
-                // Execute the request and use the response inside the block
-                // .use {} ensures the response body is closed after we're done
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        return@withContext emptyList()
-                    }
+    private fun apiRequest(url: String): Request =
+        Request.Builder().url(url).header("Accept", "application/vnd.github+json").build()
 
-                    // JsonReader streams the JSON array one element at a time
-                    JsonReader(response.body.charStream()).use { reader ->
-                        reader.beginArray() // The response is a JSON array [...]
-
-                        while (reader.hasNext()) {
-                            // Parse one release object from the stream
-                            val githubRelease = gson.fromJson<GithubRelease>(reader, GithubRelease::class.java)
-                            val fridaAssets = mutableListOf<FridaAsset>()
-
-                            // Filter assets: we only want frida-server binaries for Android
-                            for (asset in githubRelease.assets) {
-                                val name = asset.name
-                                // Keep only files like: frida-server-16.7.0-android-arm64.xz
-                                if (name.startsWith("frida-server-") &&
-                                    (name.endsWith(".xz") || name.endsWith(".zip"))) {
-
-                                    // Extract the architecture from the filename using regex
-                                    // Pattern: "android-(arm|arm64|x86|x86_64)"
-                                    val archPattern = "android-(arm|arm64|x86|x86_64)".toRegex()
-                                    val matchResult = archPattern.find(name)
-                                    val architecture = matchResult?.groupValues?.get(1) ?: "unknown"
-
-                                    fridaAssets.add(
-                                        FridaAsset(
-                                            name = name,
-                                            downloadUrl = asset.browserDownloadUrl,
-                                            architecture = architecture,
-                                            size = asset.size
-                                        )
-                                    )
-                                }
-                            }
-
-                            // Only include releases that have Android server assets
-                            if (fridaAssets.isNotEmpty()) {
-                                releases.add(
-                                    FridaRelease(
-                                        // Tag name is the version number (e.g., "16.7.0")
-                                        version = githubRelease.tagName,
-                                        // publishedAt is "2024-01-15T10:00:00Z" — we only want the date part
-                                        releaseDate = githubRelease.publishedAt.split("T")[0],
-                                        assets = fridaAssets
-                                    )
-                                )
-                            }
-                        }
-
-                        reader.endArray()
-                    }
-                }
-
-                return@withContext releases
-            } catch (e: Exception) {
-                return@withContext emptyList()
-            }
+    /**
+     * Fetches the latest Frida releases (GitHub returns 30 per page).
+     *
+     * @throws IOException if GitHub can't be reached or refuses the request
+     */
+    suspend fun getAvailableFridaReleases(): List<FridaRelease> = withContext(Dispatchers.IO) {
+        http.newCall(apiRequest(FRIDA_GITHUB_API)).execute().use { response ->
+            if (!response.isSuccessful) throw IOException(httpError(response.code))
+            parseReleases(response.body.charStream())
         }
     }
 
     /**
-     * Finds the download URL for a specific Frida version and device architecture.
-     *
-     * First looks in the cached releases list, then falls back to constructing
-     * the URL manually if the version isn't in the list (e.g., older releases).
-     *
-     * @param version The Frida version string, e.g. "16.7.0"
-     * @param architecture The device architecture, e.g. "arm64"
-     * @return Download URL string, or null if not found
+     * Parses the releases list one element at a time: the whole answer is several MB, mostly
+     * assets for other systems. Releases without Android binaries are left out.
      */
-    suspend fun getFridaServerUrl(version: String, architecture: String): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val releases = getAvailableFridaReleases()
-                // Find the release that matches the requested version
-                val release = releases.find { it.version == version }
-
-                if (release != null) {
-                    // Look for an asset that matches the device architecture
-                    val asset = release.assets.find { it.architecture == architecture }
-                    if (asset != null) return@withContext asset.downloadUrl
-
-                    // Fallback: search by partial filename match
-                    val fallback = release.assets.find { it.name.contains("-android-$architecture") }
-                    if (fallback != null) return@withContext fallback.downloadUrl
+    internal fun parseReleases(json: Reader): List<FridaRelease> {
+        val gson = Gson()
+        val releases = mutableListOf<FridaRelease>()
+        try {
+            JsonReader(json).use { reader ->
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    val release: GithubRelease = gson.fromJson(reader, GithubRelease::class.java)
+                    toFridaRelease(release)?.let { releases += it }
                 }
-
-                // Last resort: build the URL manually and verify it exists
-                return@withContext buildCustomVersionUrl(version, architecture)
-            } catch (e: Exception) {
-                return@withContext null
+                reader.endArray()
             }
+        } catch (e: RuntimeException) { // JsonParseException, IllegalStateException...
+            throw IOException("unexpected answer from GitHub", e)
         }
+        return releases
+    }
+
+    private fun toFridaRelease(release: GithubRelease): FridaRelease? {
+        val version = release.tagName ?: return null
+        val assets = release.assets.orEmpty().mapNotNull { asset ->
+            val (tool, architecture) = parseAssetName(asset.name.orEmpty()) ?: return@mapNotNull null
+            val url = asset.browserDownloadUrl ?: return@mapNotNull null
+            FridaAsset(tool, architecture, url, sha256 = asset.digest?.substringAfter("sha256:", "")?.ifEmpty { null })
+        }
+        if (assets.isEmpty()) return null
+        return FridaRelease(version, release.publishedAt.orEmpty().substringBefore('T'), assets)
+    }
+
+    private val ASSET_NAME = Regex("^($SERVER|$INJECT)-.+-android-(arm64|arm|x86_64|x86)\\.xz$")
+
+    /** Tool and architecture of an Android binary, or null for any other release file */
+    internal fun parseAssetName(name: String): Pair<String, String>? =
+        ASSET_NAME.find(name)?.let { it.groupValues[1] to it.groupValues[2] }
+
+    /**
+     * Finds the binary of [tool] for a version and architecture.
+     *
+     * Looks in [known] first, then asks GitHub for that release. If the API doesn't answer
+     * (it allows 60 requests per hour and IP), the download URL is built by hand.
+     *
+     * @throws IOException if the release has no such binary
+     */
+    suspend fun findAsset(
+        tool: String,
+        version: String,
+        architecture: String,
+        known: List<FridaRelease> = emptyList()
+    ): FridaAsset = withContext(Dispatchers.IO) {
+        // The version ends up in a URL and in a shell command
+        if (!isValidVersionFormat(version)) throw IOException("'$version' is not a valid version")
+        val release = known.find { it.version == version } ?: fetchRelease(version)
+            ?: return@withContext FridaAsset(
+                tool, architecture, "$FRIDA_DOWNLOADS/$version/$tool-$version-android-$architecture.xz"
+            )
+        release.assets.find { it.tool == tool && it.architecture == architecture }
+            ?: throw IOException("Frida $version has no $tool for $architecture")
     }
 
     /**
-     * Constructs a download URL for a specific version and verifies it exists.
-     *
-     * Used when the version is not in the GitHub API response (e.g., very old releases).
-     * Sends a HEAD request (no body, just checks if the URL is valid).
-     *
-     * @param version Frida version, e.g. "16.5.9"
-     * @param architecture Device architecture, e.g. "arm64"
-     * @return The URL if it exists on GitHub, null otherwise
+     * One release by version, or null when the API can't answer.
+     * @throws IOException if that version doesn't exist
      */
-    private suspend fun buildCustomVersionUrl(version: String, architecture: String): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val fileName = "frida-server-$version-android-$architecture.xz"
-                val url = "https://github.com/frida/frida/releases/download/$version/$fileName"
-
-                val client = OkHttpClient.Builder()
-                    .followRedirects(true)
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .build()
-
-                // HEAD request: like GET but without downloading the body
-                // Used to check if a URL exists without wasting bandwidth
-                val request = Request.Builder().url(url).head().build()
-
-                client.newCall(request).execute().use { response ->
-                    // 200 OK or 302 redirect both mean the file exists
-                    if (response.isSuccessful || response.code == 302) url else null
+    private fun fetchRelease(version: String): FridaRelease? {
+        val release = try {
+            http.newCall(apiRequest("$FRIDA_GITHUB_API/tags/$version")).execute().use { response ->
+                when {
+                    response.isSuccessful -> Gson().fromJson(response.body.charStream(), GithubRelease::class.java)
+                    response.code == 404 -> null
+                    else -> return null
                 }
-            } catch (e: Exception) {
-                null
             }
+        } catch (e: IOException) {
+            return null
+        } catch (e: RuntimeException) {
+            return null
         }
+        return release?.let { toFridaRelease(it) } ?: throw IOException("Frida $version doesn't exist or has no Android build")
+    }
+
+    private fun httpError(code: Int): String = when (code) {
+        403, 429 -> "GitHub's hourly request limit was reached (HTTP $code), try again later"
+        else -> "GitHub answered HTTP $code"
     }
 
     /**
@@ -281,160 +258,105 @@ object FridaUtils {
     // -------------------------------------------------------------------------
 
     /**
-     * Downloads the Frida server binary from the given URL.
+     * Downloads and decompresses a binary into the app's private cache.
      *
-     * Handles three file formats:
-     *  - .xz  → decompress with XZInputStream
-     *  - .zip → extract the binary entry with ZipInputStream
-     *  - raw  → save directly (no decompression needed)
+     * The .xz is decompressed as it arrives, and its SHA-256 is compared with the one GitHub
+     * publishes. The caller deletes the file once it is installed.
      *
-     * The downloaded file is saved to the app's private files directory
-     * (context.filesDir), which is /data/data/com.hackpuntes.fridagate/files/
-     * This directory is readable only by our app, not by other apps.
-     *
-     * @param context Android context (needed to get the files directory)
-     * @param url The direct download URL for the binary
-     * @return The decompressed File object, or null if download/decompression failed
+     * @param onProgress Called with the percentage downloaded, every time it changes
+     * @throws IOException if the download fails or the checksum doesn't match
      */
-    suspend fun downloadFridaServerFromUrl(context: Context, url: String): File? {
-        return withContext(Dispatchers.IO) {
+    suspend fun download(context: Context, asset: FridaAsset, onProgress: (Int) -> Unit = {}): File =
+        withContext(Dispatchers.IO) {
+            val target = File(context.cacheDir, asset.tool)
             try {
-                val client = OkHttpClient.Builder()
-                    .followRedirects(true)
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS) // Large file — needs more time
-                    .build()
-
-                val downloadRequest = Request.Builder().url(url).build()
-
-                // Destination file: app's private directory + "frida-server"
-                val fridaFile = File(context.filesDir, "frida-server")
-
-                client.newCall(downloadRequest).execute().use { response ->
-                    if (!response.isSuccessful) return@withContext null
-
-                    response.body.let { body ->
-                        when {
-                            // --- Handle .xz compressed files ---
-                            url.endsWith(".xz") -> {
-                                // First save the compressed file to disk
-                                val compressedFile = File(context.filesDir, "frida-server.xz")
-
-                                // Write the downloaded bytes to the .xz file
-                                FileOutputStream(compressedFile).use { output ->
-                                    body.byteStream().use { input ->
-                                        val buffer = ByteArray(8192) // 8KB chunks
-                                        var bytesRead: Int
-                                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                                            output.write(buffer, 0, bytesRead)
-                                        }
-                                    }
-                                }
-
-                                // Decompress the .xz file into the final binary
-                                try {
-                                    XZInputStream(FileInputStream(compressedFile)).use { xzInput ->
-                                        FileOutputStream(fridaFile).use { output ->
-                                            val buffer = ByteArray(8192)
-                                            var bytesRead: Int
-                                            while (xzInput.read(buffer).also { bytesRead = it } != -1) {
-                                                output.write(buffer, 0, bytesRead)
-                                            }
-                                        }
-                                    }
-                                    compressedFile.delete() // Clean up the .xz file
-                                } catch (e: Exception) {
-                                    // Clean up both files if decompression fails
-                                    compressedFile.delete()
-                                    if (fridaFile.exists()) fridaFile.delete()
-                                    throw IOException("Failed to decompress .xz file", e)
-                                }
-                            }
-
-                            // --- Handle .zip compressed files ---
-                            url.endsWith(".zip") -> {
-                                // ZipInputStream lets us read entries inside the zip
-                                ZipInputStream(body.byteStream()).use { zipStream ->
-                                    var entry = zipStream.nextEntry
-                                    while (entry != null) {
-                                        // Find the entry that contains "frida-server"
-                                        if (entry.name.contains("frida-server")) {
-                                            FileOutputStream(fridaFile).use { output ->
-                                                val buffer = ByteArray(8192)
-                                                var bytesRead: Int
-                                                while (zipStream.read(buffer).also { bytesRead = it } != -1) {
-                                                    output.write(buffer, 0, bytesRead)
-                                                }
-                                            }
-                                            break // Found it, stop looking
-                                        }
-                                        zipStream.closeEntry()
-                                        entry = zipStream.nextEntry
-                                    }
-                                }
-                            }
-
-                            // --- Handle raw (uncompressed) files ---
-                            else -> {
-                                FileOutputStream(fridaFile).use { output ->
-                                    body.byteStream().use { input ->
-                                        val buffer = ByteArray(8192)
-                                        var bytesRead: Int
-                                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                                            output.write(buffer, 0, bytesRead)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                http.newCall(Request.Builder().url(asset.downloadUrl).build()).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException(httpError(response.code))
+                    val counted = ProgressStream(response.body.byteStream(), response.body.contentLength(), onProgress)
+                    unpack(counted, target, asset.sha256)
                 }
-
-                // Mark the file as executable so Android can run it as a process
-                fridaFile.setExecutable(true)
-                return@withContext fridaFile
+                target
             } catch (e: Exception) {
-                return@withContext null
+                target.delete()
+                throw e
+            }
+        }
+
+    /**
+     * Decompresses the .xz in [input] into [target] and checks the SHA-256 of the .xz.
+     * @param sha256 Expected checksum in hexadecimal, or null to skip the check
+     */
+    internal fun unpack(input: InputStream, target: File, sha256: String?) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        // XZInputStream reads up to the end of the file, so the digest covers all of it
+        XZInputStream(DigestInputStream(input, digest)).use { xz ->
+            target.outputStream().use { output -> xz.copyTo(output, 64 * 1024) }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (sha256 != null && !actual.equals(sha256, ignoreCase = true)) {
+            throw IOException("the SHA-256 of the download doesn't match the one published by GitHub")
+        }
+    }
+
+    /** Reports how much of a stream of [total] bytes has been read. Silent if the size is unknown. */
+    private class ProgressStream(
+        input: InputStream,
+        private val total: Long,
+        private val onProgress: (Int) -> Unit
+    ) : FilterInputStream(input) {
+        private var done = 0L
+        private var lastPercent = -1
+
+        override fun read(): Int = super.read().also { if (it >= 0) advance(1) }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            super.read(buffer, offset, length).also { if (it > 0) advance(it) }
+
+        private fun advance(bytes: Int) {
+            if (total <= 0) return
+            done += bytes
+            val percent = (done * 100 / total).toInt().coerceAtMost(100)
+            if (percent != lastPercent) {
+                lastPercent = percent
+                onProgress(percent)
             }
         }
     }
 
     /**
      * Installs the Frida server binary to /data/local/tmp/<name> using root commands.
-     *
-     * Steps:
-     *  1. Copy the file from our app's private directory to /data/local/tmp/
-     *     (needs root: the app can't write there directly)
-     *  2. chmod 755 so Android can execute it
-     *  3. Save the version number to a text file for later display
+     * If the server is running it is stopped first: the old version would go on otherwise.
      *
      * @param fridaFile The downloaded binary file (in the app's private directory)
      * @param version The version string to save (e.g., "16.7.0")
      * @param config Binary name to install it under
-     * @return true if installation was successful
+     * @return null on success, or the reason it failed
      */
-    suspend fun installFridaServer(fridaFile: File, version: String, config: FridaServerConfig): Boolean {
-        return withContext(Dispatchers.IO) {
-            val target = ShellUtils.quote(config.binaryPath)
-            val copy = RootUtils.exec("cp ${ShellUtils.quote(fridaFile.absolutePath)} $target && chmod 755 $target")
-            if (!copy.isSuccess) return@withContext false
-
-            saveInstalledVersion(version)
-            isFridaServerInstalled(config)
+    suspend fun installFridaServer(fridaFile: File, version: String, config: FridaServerConfig): String? =
+        withContext(Dispatchers.IO) {
+            if (isFridaServerRunning(config) && !stopFridaServer(config)) {
+                return@withContext "the running frida-server could not be stopped"
+            }
+            installBinary(fridaFile, config.binaryPath, version, FRIDA_VERSION_FILE)
         }
-    }
 
     /**
-     * Saves the installed Frida version to a text file on the device.
-     * This file is read by getInstalledFridaVersion() to display the current version.
+     * Copies [file] to [target] as root, makes it executable and saves its version number.
+     * The copy goes to a temporary name first: writing over a binary that is running fails,
+     * and a copy cut in half would leave a broken binary in place.
      *
-     * @param version The version string to save
-     * @return true if the file was written successfully
+     * @return null on success, or the reason it failed
      */
-    suspend fun saveInstalledVersion(version: String): Boolean {
-        return withContext(Dispatchers.IO) {
-            RootUtils.exec("printf '%s\\n' ${ShellUtils.quote(version)} > $FRIDA_VERSION_FILE").isSuccess
-        }
+    internal fun installBinary(file: File, target: String, version: String, versionFile: String): String? {
+        val staged = ShellUtils.quote("$target.new")
+        val result = RootUtils.exec(
+            "cp ${ShellUtils.quote(file.absolutePath)} $staged && chmod 755 $staged" +
+                " && mv -f $staged ${ShellUtils.quote(target)}" +
+                " && printf '%s\\n' ${ShellUtils.quote(version)} > $versionFile" +
+                " || { rc=\$?; rm -f $staged; exit \$rc; }",
+            timeoutMs = 120_000
+        )
+        return if (result.isSuccess) null else result.errorMessage
     }
 
     /**
@@ -454,15 +376,17 @@ object FridaUtils {
     // -------------------------------------------------------------------------
 
     /**
-     * Starts frida-server with no extra flags, on the configured port.
-     * Delegates to startFridaServerWithFlags with an empty string.
+     * Outcome of a start attempt.
      *
-     * @return true if the server started successfully
+     * @param error          null if the server is running, otherwise why it didn't start
+     * @param alreadyRunning it was running before, so the flags and settings were not applied
      */
-    suspend fun startFridaServer(config: FridaServerConfig): Boolean = startFridaServerWithFlags("", config)
+    data class StartResult(val error: String?, val alreadyRunning: Boolean = false) {
+        val success: Boolean get() = error == null
+    }
 
     /**
-     * Starts frida-server with optional command-line flags.
+     * Starts frida-server, optionally with extra command-line flags.
      *
      * The flags are split into arguments (ShellUtils.splitArgs) and every argument is
      * quoted, so whatever the user types is passed to frida-server as data and can't
@@ -470,50 +394,56 @@ object FridaUtils {
      * flags already choose a listen address.
      *
      *  - nohup: keeps the process running after the shell that started it exits
-     *  - </dev/null >/dev/null 2>&1: detaches it from the root shell's input and output
+     *  - </dev/null >log 2>&1: detaches it from the root shell's input and output, and keeps
+     *    what it prints, which is the only explanation when it doesn't start
      *  - &: runs it in the background (non-blocking)
      *
-     * @param flags Extra flags for frida-server (e.g., "-l 0.0.0.0:27042 --token=secret")
      * @param config Binary name and port
-     * @return true if the server is running after the start attempt,
-     *         false if it isn't or [flags] has an unclosed quote
+     * @param flags Extra flags for frida-server (e.g., "-l 0.0.0.0:27042 --token=secret")
      */
-    suspend fun startFridaServerWithFlags(flags: String, config: FridaServerConfig): Boolean {
+    suspend fun startFridaServer(config: FridaServerConfig, flags: String = ""): StartResult {
         val args = try {
             val userArgs = ShellUtils.splitArgs(flags)
             (config.listenArgs(userArgs) + userArgs).joinToString("") { " " + ShellUtils.quote(it) }
         } catch (e: IllegalArgumentException) {
-            return false
+            return StartResult(error = e.message ?: "invalid flags")
         }
         return withContext(Dispatchers.IO) {
             // Don't start a second instance if it's already running
-            if (isFridaServerRunning(config)) return@withContext true
+            if (isFridaServerRunning(config)) return@withContext StartResult(error = null, alreadyRunning = true)
 
-            RootUtils.exec("nohup ${ShellUtils.quote(config.binaryPath)}$args </dev/null >/dev/null 2>&1 &")
+            val launch = RootUtils.exec(
+                "mkdir -p $SERVER_LOG_DIR; " +
+                    "nohup ${ShellUtils.quote(config.binaryPath)}$args </dev/null >$SERVER_LOG 2>&1 &"
+            )
+            if (!launch.isSuccess) return@withContext StartResult(error = launch.errorMessage)
 
             // Wait 1.5 seconds for the server to fully initialize, then verify it is up
-            Thread.sleep(1500)
-            isFridaServerRunning(config)
+            delay(1500)
+            if (isFridaServerRunning(config)) return@withContext StartResult(error = null)
+            val output = RootUtils.exec("tail -n 3 $SERVER_LOG").stdout.trim()
+            StartResult(error = output.ifEmpty { "it exited without any message" })
         }
     }
 
     /**
      * Stops every frida-server process (found by its configured name).
      *
-     * pidof finds the processes by name and kill -9 (SIGKILL, can't be ignored)
-     * ends them. killall is a fallback for unusual toolsets.
+     * SIGTERM first, so it can undo its changes in the system processes it instruments and
+     * delete its temporary files. SIGKILL if it is still there after two seconds.
      *
      * @return true if no frida-server process is left
      */
     suspend fun stopFridaServer(config: FridaServerConfig): Boolean {
         return withContext(Dispatchers.IO) {
             val name = ShellUtils.quote(config.name)
-            RootUtils.exec("pids=\$(pidof $name) && kill -9 \$pids")
-            Thread.sleep(300)
-            if (!isFridaServerRunning(config)) return@withContext true
-
-            RootUtils.exec("killall -9 $name")
-            Thread.sleep(500)
+            for (signal in listOf("TERM", "KILL")) {
+                RootUtils.exec("pids=\$(pidof $name) && kill -$signal \$pids")
+                repeat(10) {
+                    if (!isFridaServerRunning(config)) return@withContext true
+                    delay(200)
+                }
+            }
             !isFridaServerRunning(config)
         }
     }
@@ -542,6 +472,24 @@ object FridaUtils {
     suspend fun isFridaServerRunning(config: FridaServerConfig): Boolean {
         return withContext(Dispatchers.IO) {
             RootUtils.exec("pidof ${ShellUtils.quote(config.name)}").isSuccess
+        }
+    }
+
+    /**
+     * Arguments the running server was started with, separated by spaces ("" when it has none),
+     * or null if it isn't running. Read from the process itself, so it is right even if another
+     * tab, or another tool, started it.
+     */
+    suspend fun runningServerFlags(config: FridaServerConfig): String? {
+        return withContext(Dispatchers.IO) {
+            val result = RootUtils.exec(
+                "pid=\$(pidof ${ShellUtils.quote(config.name)}) && tr '\\0' '\\n' < /proc/\${pid%% *}/cmdline"
+            )
+            if (!result.isSuccess) return@withContext null
+            result.stdout.trim().lines().drop(1).joinToString(" ") { arg ->
+                // Quoted only when needed: the text can be used again as custom flags
+                if (arg.isNotEmpty() && arg.none { it.isWhitespace() || it in "'\"\\" }) arg else ShellUtils.quote(arg)
+            }
         }
     }
 

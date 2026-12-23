@@ -90,6 +90,44 @@ class ProxyUtilsTest {
     }
 
     @Test
+    fun readsTheDestinationFromLiveRules() {
+        val ours = """
+            -P OUTPUT ACCEPT
+            -A OUTPUT -j FRIDAGATE_OUT
+            -A FRIDAGATE_OUT -m owner --uid-owner 10123 -j RETURN
+            -A FRIDAGATE_OUT -p tcp -m tcp --dport 80 -m owner --uid-owner 10200 -j DNAT --to-destination 192.168.1.10:8080
+            -A FRIDAGATE_OUT -p tcp -m tcp --dport 443 -m owner --uid-owner 10200 -j DNAT --to-destination 192.168.1.10:8443
+        """.trimIndent()
+        assertEquals(
+            ProxyUtils.RedirectState(true, targetUid = 10200, http = "192.168.1.10:8080", https = "192.168.1.10:8443"),
+            ProxyUtils.parseRedirectState(ours)
+        )
+
+        val fromVersion10 = """
+            -A OUTPUT -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.0.0.5:8080
+            -A OUTPUT -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.0.0.5:8080
+        """.trimIndent()
+        assertEquals(
+            ProxyUtils.RedirectState(true, targetUid = null, http = "10.0.0.5:8080", https = "10.0.0.5:8080"),
+            ProxyUtils.parseRedirectState(fromVersion10)
+        )
+
+        // Someone else's redirect is not ours
+        val other = "-A OUTPUT -p tcp -m tcp --dport 8000 -j DNAT --to-destination 10.0.0.5:8080"
+        assertEquals(ProxyUtils.RedirectState(active = false), ProxyUtils.parseRedirectState(other))
+    }
+
+    @Test
+    fun readsTheSystemProxyFromTheSettings() {
+        assertEquals("192.168.1.10:8080", ProxyUtils.parseSystemProxy("192.168.1.10:8080\n192.168.1.10\n8080\n"))
+        // Android's own copy, which comes back after a reboot, counts too
+        assertEquals("192.168.1.10:8080", ProxyUtils.parseSystemProxy("null\n192.168.1.10\n8080\n"))
+        assertEquals(null, ProxyUtils.parseSystemProxy("null\nnull\nnull\n"))
+        assertEquals(null, ProxyUtils.parseSystemProxy(":0\n\n0\n"))
+        assertEquals(null, ProxyUtils.parseSystemProxy(""))
+    }
+
+    @Test
     fun generatedScriptsAreValidShellSyntax() {
         assumeTrue(File("/bin/sh").canExecute())
         val scripts = listOf(

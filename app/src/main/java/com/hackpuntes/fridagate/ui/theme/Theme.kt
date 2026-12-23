@@ -7,7 +7,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * Fridagate always uses the dark hacker theme — no light mode.
+ * Fridagate uses the dark hacker theme by default; the button in the top bar switches to the
+ * light one.
  *
  * Material3 darkColorScheme maps our custom colors to semantic roles:
  *
@@ -24,6 +25,9 @@ import androidx.compose.ui.graphics.Color
  *
  *  surface          → card / sheet / dialog backgrounds
  *  onSurface        → text on surface elements
+ *  surfaceContainer* → what Material3 really paints cards (Highest), menus and the bottom
+ *                     bar (plain) and dialogs (High) with. They don't derive from surface:
+ *                     left out, everything above came out in Material's default grey
  *  surfaceVariant   → slightly different surface (e.g., input field background)
  *  onSurfaceVariant → muted text on surface (subtitles, placeholders)
  *
@@ -60,6 +64,11 @@ private val HackerColorScheme = darkColorScheme(
     onSurface            = TextPrimary,       // White text on cards
     surfaceVariant       = SurfaceVariant,    // #141C2E — input fields, chips
     onSurfaceVariant     = TextSecondary,     // #8A9BC0 — muted/subtitle text
+    surfaceContainerLowest  = BackgroundDark,
+    surfaceContainerLow     = SurfaceDark,
+    surfaceContainer        = SurfaceDark,    // Bottom bar, menus
+    surfaceContainerHigh    = SurfaceVariant, // Dialogs
+    surfaceContainerHighest = SurfaceDark,    // Cards
 
     // ── Errors ───────────────────────────────────────────────────────────────
     error                = RedError,          // #FF3B5C — error text and icons
@@ -69,7 +78,7 @@ private val HackerColorScheme = darkColorScheme(
 
     // ── Outlines & dividers ──────────────────────────────────────────────────
     outline              = BorderColor,       // #1E2D45 — card borders, dividers
-    outlineVariant       = SurfaceVariant
+    outlineVariant       = BorderColor
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -93,6 +102,11 @@ private val LightColorScheme = lightColorScheme(
     onSurface            = Color(0xFF0D1117),
     surfaceVariant       = Color(0xFFE8EDF5),
     onSurfaceVariant     = Color(0xFF4A5568),
+    surfaceContainerLowest  = Color.White,
+    surfaceContainerLow     = Color.White,
+    surfaceContainer        = Color.White,
+    surfaceContainerHigh    = Color.White,
+    surfaceContainerHighest = Color.White,
 
     error                = RedError,
     onError              = Color.White,

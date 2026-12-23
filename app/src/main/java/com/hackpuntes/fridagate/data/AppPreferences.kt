@@ -67,6 +67,8 @@ class AppPreferences(private val context: Context) {
         val CA_REINSTALL_ON_BOOT = booleanPreferencesKey("ca_reinstall_on_boot")
         val FRIDA_SERVER_NAME = stringPreferencesKey("frida_server_name")
         val FRIDA_SERVER_PORT = intPreferencesKey("frida_server_port")
+        val FRIDA_SERVER_FLAGS = stringPreferencesKey("frida_server_flags")
+        val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 
     // -------------------------------------------------------------------------
@@ -212,6 +214,28 @@ class AppPreferences(private val context: Context) {
             preferences[Keys.FRIDA_SERVER_NAME] = config.name
             preferences[Keys.FRIDA_SERVER_PORT] = config.port
         }
+    }
+
+    /** Extra command-line flags for frida-server, as the user typed them */
+    val fridaServerFlags: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[Keys.FRIDA_SERVER_FLAGS] ?: ""
+    }
+
+    suspend fun saveFridaServerFlags(flags: String) {
+        context.dataStore.edit { preferences -> preferences[Keys.FRIDA_SERVER_FLAGS] = flags }
+    }
+
+    // -------------------------------------------------------------------------
+    // Appearance
+    // -------------------------------------------------------------------------
+
+    /** Dark theme (default) or light theme */
+    val darkTheme: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[Keys.DARK_THEME] ?: true
+    }
+
+    suspend fun saveDarkTheme(enabled: Boolean) {
+        context.dataStore.edit { preferences -> preferences[Keys.DARK_THEME] = enabled }
     }
 
     // -------------------------------------------------------------------------

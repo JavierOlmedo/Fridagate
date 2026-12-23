@@ -67,7 +67,8 @@ fun AppPicker(
         ExposedDropdownMenu(
             expanded = expanded && enabled,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.heightIn(max = 300.dp)
+            modifier = Modifier.heightIn(max = 300.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
         ) {
             if (allAppsOption != null) {
                 DropdownMenuItem(

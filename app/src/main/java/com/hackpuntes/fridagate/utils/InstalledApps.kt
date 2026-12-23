@@ -26,7 +26,7 @@ object InstalledApps {
             pm.getInstalledApplications(0)
         }
         return all
-            .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 }
+            .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != context.packageName }
             .map { AppInfo(name = it.loadLabel(pm).toString(), packageName = it.packageName) }
             .sortedBy { it.name.lowercase() }
     }

@@ -15,8 +15,10 @@
     <!-- usesCleartextTraffic: Burp serves its CA over plain HTTP (http://<burp-ip>:<port>/cert).
          Since Android 9 cleartext is blocked by default and the CA download would fail.
          Everything else (GitHub API and downloads) uses HTTPS. -->
+    <!-- allowBackup is off and the backup rules exclude everything: the app's data holds the
+         imported scripts and the name of the app under test, which don't belong in the cloud. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"

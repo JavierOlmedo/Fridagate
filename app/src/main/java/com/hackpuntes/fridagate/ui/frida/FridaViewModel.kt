@@ -1,10 +1,11 @@
 package com.hackpuntes.fridagate.ui.frida
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hackpuntes.fridagate.data.AppPreferences
+import com.hackpuntes.fridagate.ui.components.BusyTracker
+import com.hackpuntes.fridagate.ui.components.OperationLog
 import com.hackpuntes.fridagate.utils.FridaServerConfig
 import com.hackpuntes.fridagate.utils.FridaUtils
 import com.hackpuntes.fridagate.utils.InputValidator
@@ -14,7 +15,9 @@ import com.hackpuntes.fridagate.utils.ShellUtils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
  * FridaViewModel - Manages the state and business logic for the Frida screen.
@@ -37,27 +40,33 @@ import kotlinx.coroutines.launch
  */
 class FridaViewModel(application: Application) : AndroidViewModel(application) {
 
-    // Saved settings: frida-server binary name and port
+    // Saved settings: frida-server name, port and flags, and the version chosen by the user
     private val prefs = AppPreferences(application)
-
-    /** Binary name and port frida-server is installed and started with */
-    private val _serverConfig = MutableStateFlow(FridaServerConfig())
-    val serverConfig: StateFlow<FridaServerConfig> = _serverConfig.asStateFlow()
 
     // -------------------------------------------------------------------------
     // UI State — each property below is a piece of state that the UI observes.
     // When any of these change, Compose automatically recomposes the affected UI.
+    // MutableStateFlow is only changed here; the UI gets a read-only StateFlow.
     // -------------------------------------------------------------------------
 
-    /**
-     * Whether a background operation is in progress (download, install, etc.).
-     * When true, the UI shows a loading indicator and disables buttons.
-     *
-     * MutableStateFlow: internal, can be changed only from within this ViewModel
-     * StateFlow (asStateFlow): exposed to the UI as read-only
-     */
-    private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+    /** Whether an operation is in progress. The UI shows a spinner and disables its buttons. */
+    private val busy = BusyTracker()
+    val isLoading: StateFlow<Boolean> = busy.isBusy
+
+    /** Text under the spinner, such as the download progress */
+    private val _status = MutableStateFlow<String?>(null)
+    val status: StateFlow<String?> = _status.asStateFlow()
+
+    private val log = OperationLog()
+    val logs: StateFlow<List<String>> = log.lines
+
+    /** Whether root access is available on the device */
+    private val _isRootAvailable = MutableStateFlow(false)
+    val isRootAvailable: StateFlow<Boolean> = _isRootAvailable.asStateFlow()
+
+    /** Binary name and port frida-server is installed and started with */
+    private val _serverConfig = MutableStateFlow(FridaServerConfig())
+    val serverConfig: StateFlow<FridaServerConfig> = _serverConfig.asStateFlow()
 
     /** Whether frida-server is installed on the device */
     private val _isServerInstalled = MutableStateFlow(false)
@@ -67,43 +76,37 @@ class FridaViewModel(application: Application) : AndroidViewModel(application) {
     private val _isServerRunning = MutableStateFlow(false)
     val isServerRunning: StateFlow<Boolean> = _isServerRunning.asStateFlow()
 
-    /** The version of the installed frida-server (e.g., "16.7.0") */
-    private val _installedVersion = MutableStateFlow("Unknown")
-    val installedVersion: StateFlow<String> = _installedVersion.asStateFlow()
+    /** The version of the installed frida-server (e.g., "16.7.0"), or null */
+    private val _installedVersion = MutableStateFlow<String?>(null)
+    val installedVersion: StateFlow<String?> = _installedVersion.asStateFlow()
+
+    /** Arguments of the running server, read from the process itself */
+    private val _activeFlags = MutableStateFlow("")
+    val activeFlags: StateFlow<String> = _activeFlags.asStateFlow()
+
+    /** Flags typed last time, to fill in the dialog. Kept between sessions. */
+    private val _lastCustomFlags = MutableStateFlow("")
+    val lastCustomFlags: StateFlow<String> = _lastCustomFlags.asStateFlow()
 
     /** List of available Frida releases fetched from GitHub */
     private val _availableReleases = MutableStateFlow<List<FridaRelease>>(emptyList())
     val availableReleases: StateFlow<List<FridaRelease>> = _availableReleases.asStateFlow()
 
-    /** The version selected by the user in the dropdown */
+    /** The version to install: the one the user chose, or the latest */
     private val _selectedVersion = MutableStateFlow("")
     val selectedVersion: StateFlow<String> = _selectedVersion.asStateFlow()
-
-    /** Whether root access is available on the device */
-    private val _isRootAvailable = MutableStateFlow(false)
-    val isRootAvailable: StateFlow<Boolean> = _isRootAvailable.asStateFlow()
-
-    /**
-     * Log messages shown in the terminal-style text area.
-     * Each entry is a single line with a timestamp prefix.
-     * We use a List so Compose can efficiently detect changes.
-     */
-    private val _logs = MutableStateFlow<List<String>>(emptyList())
-    val logs: StateFlow<List<String>> = _logs.asStateFlow()
-
-    /** The last set of custom flags entered by the user (remembered across sessions) */
-    private val _lastCustomFlags = MutableStateFlow("")
-    val lastCustomFlags: StateFlow<String> = _lastCustomFlags.asStateFlow()
 
     // -------------------------------------------------------------------------
     // Initialization — runs once when the ViewModel is first created
     // -------------------------------------------------------------------------
 
     init {
-        // Check root and server status as soon as the screen opens
         checkRootAndStatus()
-        // Fetch available versions from GitHub in the background
-        loadAvailableReleases()
+        viewModelScope.launch {
+            _lastCustomFlags.value = prefs.fridaServerFlags.first()
+            _selectedVersion.value = prefs.fridaSelectedVersion.first()
+            fetchReleases()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -111,185 +114,108 @@ class FridaViewModel(application: Application) : AndroidViewModel(application) {
     // -------------------------------------------------------------------------
 
     /**
-     * Checks root availability and current frida-server status.
-     * Called on init and when the user taps the Refresh button.
+     * Checks root availability and current frida-server status, and logs the result.
      *
      * viewModelScope.launch starts a coroutine that is automatically
-     * cancelled when the ViewModel is cleared (screen is destroyed).
+     * cancelled when the ViewModel is cleared.
      */
-    fun checkRootAndStatus() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Checking root access and server status...")
-
-            // Check root access
-            val rootAvailable = RootUtils.isRootAvailable()
-            _isRootAvailable.value = rootAvailable
-
-            if (!rootAvailable) {
-                addLog("Root access NOT available — some features will be disabled")
-                _isLoading.value = false
-                return@launch
-            }
-
-            addLog("Root access available")
-
-            // Check if frida-server binary exists
-            val config = config()
-            val isInstalled = FridaUtils.isFridaServerInstalled(config)
-            _isServerInstalled.value = isInstalled
-
-            if (isInstalled) {
-                // Read the installed version from the version file
-                val version = FridaUtils.getInstalledFridaVersion()
-                _installedVersion.value = version ?: "Unknown"
-
-                // Check if the process is currently running
-                val isRunning = FridaUtils.isFridaServerRunning(config)
-                _isServerRunning.value = isRunning
-
-                val statusText = if (isRunning) "running" else "stopped"
-                addLog("Frida server ${_installedVersion.value} is installed and $statusText")
-            } else {
-                addLog("Frida server is not installed")
-                _isServerRunning.value = false
-                _installedVersion.value = "Not installed"
-            }
-
-            _isLoading.value = false
+    fun checkRootAndStatus() = operation {
+        log.add("Checking root access and server status...")
+        _isRootAvailable.value = RootUtils.isRootAvailable()
+        if (!_isRootAvailable.value) {
+            log.add("Root access NOT available — frida-server can't be installed or started")
+            return@operation
         }
+        readServerState()
+        log.add(
+            when {
+                !_isServerInstalled.value -> "Frida server is not installed"
+                _isServerRunning.value    -> "Frida server ${versionText()} is installed and running"
+                else                      -> "Frida server ${versionText()} is installed and stopped"
+            }
+        )
     }
 
-    /**
-     * Fetches the list of available Frida releases from the GitHub API.
-     * Populates the version dropdown in the UI.
-     */
+    /** Fetches the releases again */
     fun loadAvailableReleases() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Fetching available Frida releases from GitHub...")
-
-            val releases = FridaUtils.getAvailableFridaReleases()
-            _availableReleases.value = releases
-
-            if (releases.isNotEmpty()) {
-                // Auto-select the latest version if nothing is selected yet
-                if (_selectedVersion.value.isEmpty()) {
-                    _selectedVersion.value = releases.first().version
-                }
-                addLog("Found ${releases.size} releases. Latest: ${releases.first().version}")
-            } else {
-                addLog("Could not fetch releases — check internet connection")
-            }
-
-            _isLoading.value = false
-        }
+        viewModelScope.launch { fetchReleases() }
     }
 
     /**
-     * Updates the selected version when the user picks one from the dropdown.
-     *
-     * @param version The version string selected by the user (e.g., "16.7.0")
+     * Called every time the tab is shown: the ViewModel outlives the tab, and the server may
+     * have been started or stopped from the Dashboard meanwhile. Says nothing in the log.
      */
+    fun refreshQuietly() {
+        if (busy.isBusy.value || !_isRootAvailable.value) return
+        viewModelScope.launch { readServerState() }
+    }
+
+    /** Sets the version to install and remembers it */
     fun setSelectedVersion(version: String) {
         _selectedVersion.value = version
+        viewModelScope.launch { prefs.saveFridaSelectedVersion(version) }
     }
 
-    /**
-     * Sets a custom version entered manually by the user.
-     * Validates the format before accepting it.
-     *
-     * @param version Custom version string (e.g., "16.5.9")
-     */
+    /** Sets a version typed by the user (e.g., "16.7.19") after checking its format */
     fun setCustomVersion(version: String) {
-        if (!FridaUtils.isValidVersionFormat(version)) {
-            addLog("Invalid version format. Use format like: 16.5.9")
+        val trimmed = version.trim()
+        if (!FridaUtils.isValidVersionFormat(trimmed)) {
+            log.add("Invalid version format. Use format like: 16.7.19")
             return
         }
-        _selectedVersion.value = version
-        addLog("Custom version set: $version")
+        setSelectedVersion(trimmed)
+        log.add("Custom version set: $trimmed")
     }
 
     /**
-     * Downloads, decompresses, and installs frida-server for the selected version.
-     *
-     * Full flow:
-     *  1. Get the download URL for the selected version + device architecture
-     *  2. Download the file (may take a while for large binaries)
-     *  3. Decompress (.xz or .zip) and save to app's private directory
-     *  4. Copy to /data/local/tmp/ and set execute permissions via root
-     *  5. Clean up the temporary downloaded file
-     *
-     * @param context Needed to access the app's private files directory
+     * Downloads, checks and installs frida-server for the selected version.
+     * If the server was running it is started again, now with the new version.
      */
-    fun downloadAndInstall(context: Context) {
-        viewModelScope.launch {
-            val version = _selectedVersion.value
+    fun downloadAndInstall() {
+        val version = _selectedVersion.value
+        if (version.isEmpty()) {
+            log.add("No version selected")
+            return
+        }
+        operation {
             val architecture = FridaUtils.getDeviceArchitecture()
+            val config = config()
+            try {
+                log.add("Downloading frida-server $version ($architecture)...")
+                val asset = FridaUtils.findAsset(FridaUtils.SERVER, version, architecture, _availableReleases.value)
+                val file = FridaUtils.download(getApplication(), asset) { percent ->
+                    _status.value = "Downloading $percent%"
+                }
+                _status.value = null
+                log.add(if (asset.sha256 != null) "Downloaded, SHA-256 verified" else "Downloaded (GitHub gave no SHA-256 to check it with)")
 
-            if (version.isEmpty()) {
-                addLog("No version selected")
-                return@launch
+                val flags = FridaUtils.runningServerFlags(config) // null when it isn't running
+                val error = try {
+                    FridaUtils.installFridaServer(file, version, config)
+                } finally {
+                    file.delete()
+                }
+                if (error != null) {
+                    log.add("ERROR: Installation failed: $error")
+                } else {
+                    log.add("Frida server $version installed in ${config.binaryPath}")
+                    if (flags != null) {
+                        log.add("It was running: starting the new version...")
+                        start(config, flags)
+                    }
+                }
+            } catch (e: IOException) {
+                log.add("ERROR: Download failed: ${e.message ?: e}")
             }
-
-            _isLoading.value = true
-            addLog("Fetching download URL for $version ($architecture)...")
-
-            // Step 1: Get the download URL
-            val url = FridaUtils.getFridaServerUrl(version, architecture)
-            if (url == null) {
-                addLog("ERROR: Could not find download URL for $version ($architecture)")
-                _isLoading.value = false
-                return@launch
-            }
-
-            addLog("Downloading frida-server $version...")
-
-            // Step 2 & 3: Download and decompress
-            val fridaFile = FridaUtils.downloadFridaServerFromUrl(context, url)
-            if (fridaFile == null) {
-                addLog("ERROR: Download failed")
-                _isLoading.value = false
-                return@launch
-            }
-
-            addLog("Installing frida-server to /data/local/tmp/...")
-
-            // Step 4: Install via root
-            val installed = FridaUtils.installFridaServer(fridaFile, version, config())
-
-            if (installed) {
-                _isServerInstalled.value = true
-                _installedVersion.value = version
-                addLog("Frida server $version installed successfully")
-            } else {
-                addLog("ERROR: Installation failed — check root access")
-            }
-
-            // Step 5: Clean up the temporary file from app storage
-            try { fridaFile.delete() } catch (e: Exception) { /* ignore */ }
-
-            _isLoading.value = false
+            readServerState()
         }
     }
 
     /** Starts frida-server with default settings (no extra flags) */
-    fun startServer() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Starting frida-server...")
-
-            val started = FridaUtils.startFridaServer(config())
-
-            if (started) {
-                _isServerRunning.value = true
-                addLog("Frida server started successfully")
-            } else {
-                addLog("ERROR: Failed to start frida-server")
-            }
-
-            _isLoading.value = false
-        }
+    fun startServer() = operation {
+        log.add("Starting frida-server...")
+        start(config(), "")
+        readServerState()
     }
 
     /**
@@ -306,66 +232,32 @@ class FridaViewModel(application: Application) : AndroidViewModel(application) {
         try {
             ShellUtils.splitArgs(trimmed)
         } catch (e: IllegalArgumentException) {
-            addLog("ERROR: Invalid flags — ${e.message}")
+            log.add("ERROR: Invalid flags — ${e.message}")
             return
         }
         _lastCustomFlags.value = trimmed
-
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Starting frida-server with flags: $trimmed")
-
-            val started = FridaUtils.startFridaServerWithFlags(trimmed, config())
-
-            if (started) {
-                _isServerRunning.value = true
-                addLog("Frida server started with flags: $trimmed")
-            } else {
-                addLog("ERROR: Failed to start frida-server with flags")
-            }
-
-            _isLoading.value = false
+        operation {
+            prefs.saveFridaServerFlags(trimmed)
+            log.add("Starting frida-server with flags: $trimmed")
+            start(config(), trimmed)
+            readServerState()
         }
     }
 
     /** Stops the running frida-server process */
-    fun stopServer() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Stopping frida-server...")
-
-            val stopped = FridaUtils.stopFridaServer(config())
-
-            if (stopped) {
-                _isServerRunning.value = false
-                addLog("Frida server stopped successfully")
-            } else {
-                addLog("ERROR: Failed to stop frida-server")
-            }
-
-            _isLoading.value = false
-        }
+    fun stopServer() = operation {
+        log.add("Stopping frida-server...")
+        val stopped = FridaUtils.stopFridaServer(config())
+        log.add(if (stopped) "Frida server stopped successfully" else "ERROR: Failed to stop frida-server")
+        readServerState()
     }
 
     /** Stops the server (if running) and removes the binary from the device */
-    fun uninstallServer() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            addLog("Uninstalling frida-server...")
-
-            val uninstalled = FridaUtils.uninstallFridaServer(config())
-
-            if (uninstalled) {
-                _isServerInstalled.value = false
-                _isServerRunning.value = false
-                _installedVersion.value = "Not installed"
-                addLog("Frida server uninstalled successfully")
-            } else {
-                addLog("ERROR: Uninstallation failed")
-            }
-
-            _isLoading.value = false
-        }
+    fun uninstallServer() = operation {
+        log.add("Uninstalling frida-server...")
+        val uninstalled = FridaUtils.uninstallFridaServer(config())
+        log.add(if (uninstalled) "Frida server uninstalled successfully" else "ERROR: Uninstallation failed")
+        readServerState()
     }
 
     /**
@@ -379,15 +271,14 @@ class FridaViewModel(application: Application) : AndroidViewModel(application) {
         val newName = name.trim()
         val port = portText.trim().toIntOrNull()
         if (!FridaServerConfig.isValidName(newName)) {
-            addLog("ERROR: Invalid name — up to 15 letters, digits, '.', '-' or '_'")
+            log.add("ERROR: Invalid name — up to 15 letters, digits, '.', '-' or '_'")
             return
         }
         if (port == null || !InputValidator.isValidPort(port)) {
-            addLog("ERROR: Invalid port — use a number between 1 and 65535")
+            log.add("ERROR: Invalid port — use a number between 1 and 65535")
             return
         }
-        viewModelScope.launch {
-            _isLoading.value = true
+        operation {
             val old = config()
             val new = FridaServerConfig(newName, port)
             val wasRunning = FridaUtils.isFridaServerRunning(old)
@@ -395,56 +286,86 @@ class FridaViewModel(application: Application) : AndroidViewModel(application) {
             if (old.name != new.name && FridaUtils.isFridaServerInstalled(old)) {
                 val error = FridaUtils.renameFridaServer(old, new)
                 if (error != null) {
-                    addLog("ERROR: Could not rename the binary: $error")
-                    _isLoading.value = false
-                    return@launch
+                    log.add("ERROR: Could not rename the binary: $error")
+                    return@operation
                 }
-                addLog("Binary renamed: ${old.binaryPath} → ${new.binaryPath}")
+                log.add("Binary renamed: ${old.binaryPath} → ${new.binaryPath}")
             }
 
             prefs.saveFridaServerConfig(new)
-            _serverConfig.value = new
-            addLog("frida-server settings: name ${new.name}, port ${new.port}")
+            log.add("frida-server settings: name ${new.name}, port ${new.port}")
             if (!new.isDefaultPort) {
-                addLog("frida -U only reaches port 27042: run adb forward tcp:27042 tcp:${new.port}, then frida -H 127.0.0.1:27042")
+                log.add("frida -U only reaches port 27042: run adb forward tcp:27042 tcp:${new.port}, then frida -H 127.0.0.1:27042")
             }
-            if (wasRunning) addLog("Start frida-server again to use the new settings")
-
-            _isServerRunning.value = FridaUtils.isFridaServerRunning(new)
-            _isServerInstalled.value = FridaUtils.isFridaServerInstalled(new)
-            _isLoading.value = false
+            readServerState()
+            if (wasRunning) {
+                log.add(
+                    if (_isServerRunning.value) "The server is still running with the old settings: stop it and start it again"
+                    else "Start frida-server again to use the new settings"
+                )
+            }
         }
     }
 
-    /** Reads the saved binary name and port, and publishes them to the UI */
-    private suspend fun config(): FridaServerConfig =
-        prefs.fridaServerConfig().also { _serverConfig.value = it }
-
     /** Clears all log entries from the log panel */
-    fun clearLogs() {
-        _logs.value = emptyList()
-        addLog("Logs cleared")
-    }
+    fun clearLogs() = log.clear()
 
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
 
-    /**
-     * Appends a new line to the log with a timestamp prefix.
-     *
-     * Uses System.currentTimeMillis() to get the current time,
-     * formats it as HH:mm:ss (hours:minutes:seconds).
-     *
-     * @param message The log message to append
-     */
-    private fun addLog(message: String) {
-        val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
-            .format(java.util.Date())
-        // Create a new list with the new entry appended
-        // We never mutate the existing list — StateFlow needs a new object to detect the change
-        _logs.value = _logs.value + "[$time] $message"
+    /** Runs [block] in the background with the screen marked as busy */
+    private fun operation(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                busy.track(block)
+            } finally {
+                _status.value = null
+            }
+        }
     }
+
+    private suspend fun start(config: FridaServerConfig, flags: String) {
+        val result = FridaUtils.startFridaServer(config, flags)
+        log.add(
+            when {
+                result.error != null  -> "ERROR: frida-server did not start: ${result.error}"
+                result.alreadyRunning -> "Frida server was already running: stop it first to change its flags"
+                else                  -> "Frida server started successfully"
+            }
+        )
+    }
+
+    /** Reads what is really on the device and publishes it to the UI */
+    private suspend fun readServerState() {
+        val config = config()
+        val installed = FridaUtils.isFridaServerInstalled(config)
+        val flags = FridaUtils.runningServerFlags(config)
+        _installedVersion.value = if (installed) FridaUtils.getInstalledFridaVersion() else null
+        _isServerInstalled.value = installed
+        _isServerRunning.value = flags != null
+        _activeFlags.value = flags.orEmpty()
+    }
+
+    /** Fills in the version dropdown. It doesn't block the screen: GitHub may take a while. */
+    private suspend fun fetchReleases() {
+        log.add("Fetching available Frida releases from GitHub...")
+        try {
+            val releases = FridaUtils.getAvailableFridaReleases()
+            _availableReleases.value = releases
+            val latest = releases.firstOrNull()?.version ?: throw IOException("the list is empty")
+            if (_selectedVersion.value.isEmpty()) _selectedVersion.value = latest
+            log.add("Found ${releases.size} releases. Latest: $latest")
+        } catch (e: IOException) {
+            log.add("Could not fetch the releases: ${e.message ?: e}. You can still type a version by hand")
+        }
+    }
+
+    private fun versionText(): String = _installedVersion.value ?: "(unknown version)"
+
+    /** Reads the saved binary name and port, and publishes them to the UI */
+    private suspend fun config(): FridaServerConfig =
+        prefs.fridaServerConfig().also { _serverConfig.value = it }
 
     /**
      * Called automatically when the ViewModel is about to be destroyed.

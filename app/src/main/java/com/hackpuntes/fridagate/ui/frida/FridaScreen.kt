@@ -1,11 +1,7 @@
 package com.hackpuntes.fridagate.ui.frida
 
 import android.os.Build
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -18,13 +14,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.hackpuntes.fridagate.ui.components.LoadingOverlay
+import com.hackpuntes.fridagate.ui.components.LogPanel
 import com.hackpuntes.fridagate.utils.FridaServerConfig
 import com.hackpuntes.fridagate.utils.FridaUtils
 
@@ -40,7 +38,6 @@ import com.hackpuntes.fridagate.utils.FridaUtils
  *  - StatusCard          → shows installed/running status
  *  - VersionSelector     → dropdown to pick a Frida version
  *  - ActionButtons       → install, start, stop, uninstall buttons
- *  - LogPanel            → scrollable terminal-style log
  *  - CustomFlagsDialog   → dialog for entering custom flags
  */
 @Composable
@@ -51,6 +48,7 @@ fun FridaScreen(
     // collectAsState() turns a StateFlow into a Compose State object
     // Every time the StateFlow emits a new value, the composable recomposes
     val isLoading by viewModel.isLoading.collectAsState()
+    val status by viewModel.status.collectAsState()
     val isInstalled by viewModel.isServerInstalled.collectAsState()
     val isRunning by viewModel.isServerRunning.collectAsState()
     val installedVersion by viewModel.installedVersion.collectAsState()
@@ -58,11 +56,15 @@ fun FridaScreen(
     val selectedVersion by viewModel.selectedVersion.collectAsState()
     val isRootAvailable by viewModel.isRootAvailable.collectAsState()
     val logs by viewModel.logs.collectAsState()
+    val activeFlags by viewModel.activeFlags.collectAsState()
     val lastCustomFlags by viewModel.lastCustomFlags.collectAsState()
     val serverConfig by viewModel.serverConfig.collectAsState()
 
-    // Context is needed for operations that require it (e.g., file download)
-    val context = LocalContext.current
+    // The server may have been started or stopped from the Dashboard since the last visit
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshQuietly()
+        onPauseOrDispose { }
+    }
 
     // State for showing/hiding the custom flags dialog
     var showCustomFlagsDialog by remember { mutableStateOf(false) }
@@ -89,7 +91,7 @@ fun FridaScreen(
                 isInstalled = isInstalled,
                 isRunning = isRunning,
                 installedVersion = installedVersion,
-                activeFlags = lastCustomFlags,
+                activeFlags = activeFlags,
                 config = serverConfig
             )
 
@@ -117,7 +119,7 @@ fun FridaScreen(
                 isRunning = isRunning,
                 isLoading = isLoading,
                 isRootAvailable = isRootAvailable,
-                onInstall = { viewModel.downloadAndInstall(context) },
+                onInstall = { viewModel.downloadAndInstall() },
                 onStart = { viewModel.startServer() },
                 onStartCustom = { showCustomFlagsDialog = true },
                 onStop = { viewModel.stopServer() },
@@ -135,19 +137,7 @@ fun FridaScreen(
             )
         }
 
-        // ── Loading Overlay ───────────────────────────────────────────────────
-        // Shown on top of everything when an operation is in progress
-        if (isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    // Semi-transparent black background blocks interaction with UI below
-                    .background(Color.Black.copy(alpha = 0.4f)),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
-        }
+        LoadingOverlay(isLoading = isLoading, status = status)
     }
 
     // ── Custom Flags Dialog ───────────────────────────────────────────────────
@@ -208,7 +198,7 @@ private fun DeviceInfoCard(isRootAvailable: Boolean) {
 private fun StatusCard(
     isInstalled: Boolean,
     isRunning: Boolean,
-    installedVersion: String,
+    installedVersion: String?,
     activeFlags: String,
     config: FridaServerConfig
 ) {
@@ -223,7 +213,7 @@ private fun StatusCard(
 
             StatusRow(label = "Installed", value = if (isInstalled) "Yes" else "No", isActive = isInstalled)
             StatusRow(label = "Running",   value = if (isRunning) "Yes" else "No",   isActive = isRunning)
-            StatusRow(label = "Version",   value = installedVersion, isActive = installedVersion != "Not installed")
+            if (isInstalled) InfoRow(label = "Version", value = installedVersion ?: "Unknown")
             InfoRow(label = "Binary", value = config.binaryPath)
             InfoRow(label = "Port", value = config.port.toString())
 
@@ -351,7 +341,7 @@ private fun StealthCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VersionSelector(
-    releases: List<com.hackpuntes.fridagate.utils.FridaUtils.FridaRelease>,
+    releases: List<FridaUtils.FridaRelease>,
     selectedVersion: String,
     onVersionSelected: (String) -> Unit,
     onCustomVersion: (String) -> Unit,
@@ -373,7 +363,7 @@ private fun VersionSelector(
 
             ExposedDropdownMenuBox(
                 expanded = expanded,
-                onExpandedChange = { if (enabled) expanded = !expanded }
+                onExpandedChange = { expanded = enabled && it }
             ) {
                 // The text field that shows the currently selected version
                 OutlinedTextField(
@@ -394,8 +384,19 @@ private fun VersionSelector(
                 // The dropdown list
                 ExposedDropdownMenu(
                     expanded = expanded,
-                    onDismissRequest = { expanded = false }
+                    onDismissRequest = { expanded = false },
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
                 ) {
+                    // First, so it isn't hidden below thirty releases
+                    DropdownMenuItem(
+                        text = { Text("⚙ Custom version...") },
+                        onClick = {
+                            expanded = false
+                            showCustomDialog = true
+                        }
+                    )
+                    HorizontalDivider()
+
                     // List all available releases
                     releases.forEach { release ->
                         DropdownMenuItem(
@@ -415,16 +416,6 @@ private fun VersionSelector(
                             }
                         )
                     }
-
-                    // Special option at the bottom to enter a custom version
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("⚙ Custom version...") },
-                        onClick = {
-                            expanded = false
-                            showCustomDialog = true
-                        }
-                    )
                 }
             }
         }
@@ -440,7 +431,7 @@ private fun VersionSelector(
                 OutlinedTextField(
                     value = customInput,
                     onValueChange = { customInput = it },
-                    label = { Text("Version (e.g. 16.5.9)") },
+                    label = { Text("Version (e.g. 16.7.19)") },
                     singleLine = true
                 )
             },
@@ -550,82 +541,6 @@ private fun ActionButtons(
                 Icon(Icons.Default.Refresh, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Refresh Status")
-            }
-        }
-    }
-}
-
-/**
- * Terminal-style scrollable log panel.
- *
- * LazyColumn is Compose's equivalent of RecyclerView — it only renders
- * the items that are currently visible on screen, making it memory-efficient
- * for long lists.
- */
-@Composable
-private fun LogPanel(
-    logs: List<String>,
-    onClear: () -> Unit
-) {
-    // Used to programmatically scroll to the bottom when new logs arrive
-    val listState = rememberLazyListState()
-
-    // Auto-scroll to bottom whenever the logs list changes
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) {
-            // animateScrollToItem scrolls smoothly to the last item
-            listState.animateScrollToItem(logs.size - 1)
-        }
-    }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Log",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                TextButton(onClick = onClear) { Text("Clear") }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Dark background to simulate a terminal
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(200.dp)
-                    .background(
-                        color = Color(0xFF1A1A1A),
-                        shape = MaterialTheme.shapes.small
-                    )
-                    .padding(8.dp)
-            ) {
-                if (logs.isEmpty()) {
-                    Text(
-                        text = "No logs yet...",
-                        color = Color(0xFF666666),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                } else {
-                    LazyColumn(state = listState) {
-                        items(logs) { logLine ->
-                            Text(
-                                text = logLine,
-                                color = Color(0xFF00FF00), // Green text like a terminal
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                    }
-                }
             }
         }
     }

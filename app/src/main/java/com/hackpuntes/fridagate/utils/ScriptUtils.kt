@@ -3,8 +3,7 @@ package com.hackpuntes.fridagate.utils
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.google.gson.Gson
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -14,13 +13,10 @@ import java.io.InputStream
  *
  * Built-in scripts ship as raw JS files in assets/scripts/. Users can also import
  * their own .js files, which are kept in the app's private storage (files/scripts/).
- * Before an injection every script is copied to /data/local/tmp/, where frida-inject
- * (running as root) can read it.
+ * frida-inject takes a single file, so the selected scripts are joined into one bundle
+ * (see [buildBundle]) before an injection.
  */
 object ScriptUtils {
-
-    // Directory where scripts are staged (readable by root tools)
-    private const val SCRIPT_DIR = "/data/local/tmp"
 
     /**
      * Represents one bypass script available in the Extras tab.
@@ -31,7 +27,7 @@ object ScriptUtils {
      * @param category    Logical grouping: "root" or "ssl"
      * @param assetPath   Path inside assets/ for built-in scripts
      * @param localPath   Absolute path of an imported script in the app's storage
-     * @param fileName    Filename used when deploying to the device
+     * @param fileName    Name shown in the log and in the script's stack traces
      */
     data class BypassScript(
         val id: String,
@@ -64,12 +60,12 @@ object ScriptUtils {
         BypassScript(
             id          = "ssl_bypass",
             name        = "Universal SSL Pinning Bypass",
-            description = "Bypasses certificate pinning for TrustManager, OkHttp3/2, " +
-                          "Conscrypt, HostnameVerifier, Android Network Security Config, " +
-                          "and TrustKit. Works on most apps without modifications.",
+            description = "Accepts the proxy's certificate in Conscrypt's TrustManager, custom " +
+                          "TrustManagers, OkHttp, Android Network Security Config and TrustKit. " +
+                          "Native TLS (Flutter, Cronet) is not covered.",
             category    = "ssl",
-            assetPath   = "scripts/universal-android-ssl-pinning-bypass-with-frida.js",
-            fileName    = "universal-android-ssl-pinning-bypass-with-frida.js"
+            assetPath   = "scripts/ssl-pinning-bypass.js",
+            fileName    = "ssl-pinning-bypass.js"
         )
     )
 
@@ -86,9 +82,12 @@ object ScriptUtils {
      */
     fun readScriptContent(context: Context, script: BypassScript): String = when {
         script.localPath != null -> File(script.localPath).readText()
-        script.assetPath != null -> context.assets.open(script.assetPath).bufferedReader().use { it.readText() }
+        script.assetPath != null -> readAsset(context, script.assetPath)
         else -> ""
     }
+
+    private fun readAsset(context: Context, path: String): String =
+        context.assets.open(path).bufferedReader().use { it.readText() }
 
     // -------------------------------------------------------------------------
     // Imported scripts
@@ -138,8 +137,7 @@ object ScriptUtils {
         description = "Imported script",
         category    = "custom",
         localPath   = file.absolutePath,
-        // Prefixed so it can't overwrite a built-in script in /data/local/tmp
-        fileName    = "fridagate_custom_${file.name}"
+        fileName    = file.name
     )
 
     /** Safe file name for an imported script: letters, digits, '.', '-' and '_', ending in .js */
@@ -174,34 +172,57 @@ object ScriptUtils {
     }
 
     // -------------------------------------------------------------------------
-    // Device deployment
+    // Bundle for frida-inject
     // -------------------------------------------------------------------------
 
+    /** First line of the bundles made by frida-compile, which Frida loads as ES modules */
+    private const val COMPILED_BUNDLE_MARK = "\uD83D\uDCE6" // package emoji
+
+    /** True for the output of frida-compile: it can only be loaded alone and as it is */
+    internal fun isCompiledBundle(source: String): Boolean = source.startsWith(COMPILED_BUNDLE_MARK)
+
     /**
-     * Copies a script to /data/local/tmp/ so frida-inject can load it.
-     * The copy is made as root, so the app needs no storage permission.
+     * The single file frida-inject loads for [scripts]. Blocking: call it from Dispatchers.IO.
      *
-     * @param context Android context (to read the script)
-     * @param script  The script to deploy
-     * @return The script's path on the device, or null if the copy failed
+     * @throws IllegalArgumentException if a frida-compile bundle is mixed with other scripts
      */
-    suspend fun saveScriptToDevice(context: Context, script: BypassScript): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                // Write to the app's private dir first (no root needed), then copy as root
-                val tempFile = File(context.filesDir, script.fileName)
-                tempFile.writeText(readScriptContent(context, script))
+    fun bundleFor(context: Context, scripts: List<BypassScript>): String {
+        val sources = scripts.map { it.fileName to readScriptContent(context, it) }
+        val compiled = sources.firstOrNull { isCompiledBundle(it.second) }
+        if (compiled != null) {
+            require(sources.size == 1) { "${compiled.first} was made with frida-compile: launch it on its own" }
+            return compiled.second
+        }
+        return buildBundle(readAsset(context, "frida/prelude.js"), readAsset(context, "frida/java-bridge.js"), sources)
+    }
 
-                val target = "$SCRIPT_DIR/${script.fileName}"
-                val quotedTarget = ShellUtils.quote(target)
-                val copied = RootUtils.exec(
-                    "cp ${ShellUtils.quote(tempFile.absolutePath)} $quotedTarget && chmod 644 $quotedTarget"
-                ).isSuccess
-
-                tempFile.delete()
-                if (copied) target else null
-            } catch (e: Exception) {
-                null
+    /**
+     * Joins [sources] (file name to source) into one script:
+     *
+     *  1. The prelude, which copies the scripts' output (console and send) and their errors
+     *     to logcat.
+     *  2. The Java bridge, only used when the runtime has no Java object. Frida 17 stopped
+     *     shipping it, so scripts that call Java.perform failed there.
+     *  3. Every script on its own function and try/catch: two scripts can declare the same
+     *     names, and one that fails (even with a syntax error) doesn't stop the others.
+     */
+    internal fun buildBundle(prelude: String, javaBridge: String, sources: List<Pair<String, String>>): String {
+        val gson = Gson() // a JSON string is also a valid JavaScript string literal
+        return buildString {
+            appendLine(prelude)
+            appendLine("if (!('Java' in globalThis)) {")
+            appendLine("Object.defineProperty(globalThis, 'Java', { value: (function () {")
+            appendLine(javaBridge)
+            appendLine("return bridge;")
+            appendLine("})() });")
+            appendLine("}")
+            appendLine("fridagateReportErrors(Java);")
+            sources.forEach { (fileName, source) ->
+                val name = gson.toJson(fileName)
+                // The source starts on the wrapper's first line, so line numbers in errors are right
+                val wrapped = gson.toJson("(function (send) { return (function () {$source\n})(); })(fridagateSend);")
+                appendLine("try { Script.evaluate('/' + $name, $wrapped); }")
+                appendLine("catch (e) { console.error($name + ' failed: ' + (e.stack || e.message)); }")
             }
         }
     }

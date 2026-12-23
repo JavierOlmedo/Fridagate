@@ -140,6 +140,20 @@ class IptablesNetnsTest {
         assertFalse(cleaned, cleaned.contains("MASQUERADE"))
     }
 
+    @Test
+    fun disableKeepsAMasqueradeThatIsNotOurs() {
+        val output = runIsolatedOrFail(
+            """
+            iptables -w -t nat -A POSTROUTING -j MASQUERADE
+            ${sh(ProxyUtils.buildRedirectScript("192.168.1.10", 8080, 8080))}
+            ${sh(ProxyUtils.buildDisableScript())}
+            iptables -w -t nat -S
+            """
+        )
+        assertFalse(output, output.contains("FRIDAGATE"))
+        assertTrue(output, output.lines().any { it.trim() == "-A POSTROUTING -j MASQUERADE" })
+    }
+
     /** "sh -c '<script>'", so a script's own exit or set -e stays inside it */
     private fun sh(script: String) = "sh -c ${ShellUtils.quote(script)}"
 

@@ -3,6 +3,8 @@ Original author: Daniele Linguaglossa
 28/07/2021 -    Edited by Simone Quatrini
                 Code amended to correctly run on the latest frida version
         		Added controls to exclude Magisk Manager
+23/12/2026 -    Fridagate: native hooks ported to Frida 17, access() and stat() added,
+                and ProcessBuilder no longer blocks every command that contains "id" or "mount"
 */
 
 Java.perform(function() {
@@ -12,7 +14,8 @@ Java.perform(function() {
         "com.ramdroid.appquarantine", "com.ramdroid.appquarantinepro", "com.devadvance.rootcloak", "com.devadvance.rootcloakplus",
         "de.robv.android.xposed.installer", "com.saurik.substrate", "com.zachspong.temprootremovejb", "com.amphoras.hidemyroot",
         "com.amphoras.hidemyrootadfree", "com.formyhm.hiderootPremium", "com.formyhm.hideroot", "me.phh.superuser",
-        "eu.chainfire.supersu.pro", "com.kingouser.com", "com.topjohnwu.magisk"
+        "eu.chainfire.supersu.pro", "com.kingouser.com", "com.topjohnwu.magisk", "io.github.vvb2060.magisk",
+        "io.github.huskydg.magisk", "me.weishu.kernelsu", "me.bmax.apatch"
     ];
 
     var RootBinaries = ["su", "busybox", "supersu", "Superuser.apk", "KingoUser.apk", "SuperSu.apk", "magisk"];
@@ -78,14 +81,17 @@ Java.perform(function() {
         send("KeyInfo hook not loaded");
     }
 
-    PackageManager.getPackageInfo.overload('java.lang.String', 'int').implementation = function(pname, flags) {
-        var shouldFakePackage = (RootPackages.indexOf(pname) > -1);
-        if (shouldFakePackage) {
-            send("Bypass root check for package: " + pname);
-            pname = "set.package.name.to.a.fake.one.so.we.can.bypass.it";
-        }
-        return this.getPackageInfo.overload('java.lang.String', 'int').call(this, pname, flags);
-    };
+    // (String, int) everywhere, plus (String, PackageInfoFlags) since Android 13
+    PackageManager.getPackageInfo.overloads.forEach(function(overload) {
+        if (overload.argumentTypes[0].className !== 'java.lang.String') return;
+        overload.implementation = function(pname, flags) {
+            if (RootPackages.indexOf(pname) > -1) {
+                send("Bypass root check for package: " + pname);
+                pname = "set.package.name.to.a.fake.one.so.we.can.bypass.it";
+            }
+            return overload.call(this, pname, flags);
+        };
+    });
 
     NativeFile.exists.implementation = function() {
         var name = NativeFile.getName.call(this);
@@ -220,37 +226,42 @@ Java.perform(function() {
         return this.get.call(this, name);
     };
 
-    Interceptor.attach(Module.findExportByName("libc.so", "fopen"), {
-        onEnter: function(args) {
-            var path = Memory.readCString(args[0]);
-            path = path.split("/");
-            var executable = path[path.length - 1];
-            var shouldFakeReturn = (RootBinaries.indexOf(executable) > -1)
-            if (shouldFakeReturn) {
-                Memory.writeUtf8String(args[0], "/notexists");
-                send("Bypass native fopen");
-            }
-        },
-        onLeave: function(retval) {
+    // Native checks. The path or command is replaced by pointing the argument to a new string:
+    // writing over the app's own string can crash it, since literals are read-only memory.
+    // These calls exist in both Frida 16 and 17 (Module.findExportByName and Memory.readCString don't).
+    var libc = Process.getModuleByName("libc.so");
+    var missingPath = Memory.allocUtf8String("/notexists");
+    var harmlessCommand = Memory.allocUtf8String("grep");
+    var missingCommand = Memory.allocUtf8String("justafakecommandthatcannotexistsusingthisshouldthowanexceptionwheneversuiscalled");
 
-        }
+    ["fopen", "access", "stat", "lstat"].forEach(function(name) {
+        var address = libc.findExportByName(name);
+        if (address === null) return;
+        Interceptor.attach(address, {
+            onEnter: function(args) {
+                if (args[0].isNull()) return;
+                var path = args[0].readCString();
+                if (path !== null && RootBinaries.indexOf(path.split("/").pop()) > -1) {
+                    args[0] = missingPath;
+                    send("Bypass native " + name + ": " + path);
+                }
+            }
+        });
     });
 
-    Interceptor.attach(Module.findExportByName("libc.so", "system"), {
+    Interceptor.attach(libc.getExportByName("system"), {
         onEnter: function(args) {
-            var cmd = Memory.readCString(args[0]);
+            if (args[0].isNull()) return;
+            var cmd = args[0].readCString();
             send("SYSTEM CMD: " + cmd);
             if (cmd.indexOf("getprop") != -1 || cmd == "mount" || cmd.indexOf("build.prop") != -1 || cmd == "id") {
                 send("Bypass native system: " + cmd);
-                Memory.writeUtf8String(args[0], "grep");
+                args[0] = harmlessCommand;
             }
             if (cmd == "su") {
                 send("Bypass native system: " + cmd);
-                Memory.writeUtf8String(args[0], "justafakecommandthatcannotexistsusingthisshouldthowanexceptionwheneversuiscalled");
+                args[0] = missingCommand;
             }
-        },
-        onLeave: function(retval) {
-
         }
     });
 
@@ -293,7 +304,7 @@ Java.perform(function() {
         var shouldModifyCommand = false;
         for (var i = 0; i < cmd.size(); i = i + 1) {
             var tmp_cmd = cmd.get(i).toString();
-            if (tmp_cmd.indexOf("getprop") != -1 || tmp_cmd.indexOf("mount") != -1 || tmp_cmd.indexOf("build.prop") != -1 || tmp_cmd.indexOf("id") != -1) {
+            if (tmp_cmd.indexOf("getprop") != -1 || tmp_cmd == "mount" || tmp_cmd.indexOf("build.prop") != -1 || tmp_cmd == "id") {
                 shouldModifyCommand = true;
             }
         }

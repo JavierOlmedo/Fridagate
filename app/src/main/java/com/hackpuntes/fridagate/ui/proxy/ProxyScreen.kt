@@ -1,29 +1,25 @@
 package com.hackpuntes.fridagate.ui.proxy
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.ui.components.AppPicker
+import com.hackpuntes.fridagate.ui.components.LoadingOverlay
+import com.hackpuntes.fridagate.ui.components.LogPanel
+import com.hackpuntes.fridagate.utils.InputValidator
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ProxyTool
 
@@ -66,10 +62,16 @@ fun ProxyScreen() {
     val hasStagedCa by viewModel.hasStagedCa.collectAsState()
     val caReinstallOnBoot by viewModel.caReinstallOnBoot.collectAsState()
     val targetPackage by viewModel.targetPackage.collectAsState()
-    val activeTarget by viewModel.activeTarget.collectAsState()
+    val activeRedirect by viewModel.activeRedirect.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val logs by viewModel.logs.collectAsState()
+
+    // The proxy may have been turned on or off from the Dashboard since the last visit
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshQuietly()
+        onPauseOrDispose { }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -99,7 +101,8 @@ fun ProxyScreen() {
             ProxyMethodsCard(
                 apps = installedApps,
                 targetPackage = targetPackage,
-                activeTarget = activeTarget,
+                activeRedirect = activeRedirect,
+                expectedRedirect = "$burpIp:$httpPort" to "$burpIp:$httpsPort",
                 onTargetChange = { viewModel.setTargetPackage(it) },
                 transparentHint = proxyTool.transparentHint,
                 isIptablesEnabled = isIptablesEnabled,
@@ -121,24 +124,15 @@ fun ProxyScreen() {
             )
 
             // ── Section: Log ──────────────────────────────────────────────────
-            ProxyLogPanel(
+            LogPanel(
                 logs = logs,
                 onClear = { viewModel.clearLogs() },
+                refreshEnabled = !isLoading,
                 onRefresh = { viewModel.checkProxyStatus() }
             )
         }
 
-        // Loading overlay
-        if (isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.4f)),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
-        }
+        LoadingOverlay(isLoading = isLoading)
     }
 }
 
@@ -157,8 +151,8 @@ private fun ConnectionSettingsCard(
     tool: ProxyTool,
     onToolChange: (ProxyTool) -> Unit,
     ip: String,
-    httpPort: Int,
-    httpsPort: Int,
+    httpPort: String,
+    httpsPort: String,
     isBurpReachable: Boolean?,
     isLoading: Boolean,
     onIpChange: (String) -> Unit,
@@ -198,6 +192,7 @@ private fun ConnectionSettingsCard(
                 placeholder = { Text("192.168.1.100") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                isError = !InputValidator.isValidIpv4(ip),
                 // Use number keyboard with decimal point for IP addresses
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
             )
@@ -207,22 +202,8 @@ private fun ConnectionSettingsCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = httpPort.toString(),
-                    onValueChange = onHttpPortChange,
-                    label = { Text("HTTP Port") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                )
-                OutlinedTextField(
-                    value = httpsPort.toString(),
-                    onValueChange = onHttpsPortChange,
-                    label = { Text("HTTPS Port") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                )
+                PortField("HTTP Port", httpPort, onHttpPortChange, Modifier.weight(1f))
+                PortField("HTTPS Port", httpsPort, onHttpsPortChange, Modifier.weight(1f))
             }
 
             // Connection status indicator + test button
@@ -249,17 +230,35 @@ private fun ConnectionSettingsCard(
     }
 }
 
+/** Port field, marked in red while it isn't a valid port */
+@Composable
+private fun PortField(label: String, value: String, onValueChange: (String) -> Unit, modifier: Modifier) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = modifier,
+        singleLine = true,
+        isError = value.toIntOrNull()?.let { InputValidator.isValidPort(it) } != true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+    )
+}
+
 /**
  * Card with toggle switches for enabling/disabling each proxy method.
  *
  * Switch is Compose's toggle component (like a Toggle/Switch in other frameworks).
  * We use "checked" for current state and "onCheckedChange" for user interaction.
+ *
+ * @param activeRedirect   what the live iptables rules do, or null when they are off
+ * @param expectedRedirect where HTTP and HTTPS should go according to the settings on screen
  */
 @Composable
 private fun ProxyMethodsCard(
     apps: List<InstalledApps.AppInfo>,
     targetPackage: String,
-    activeTarget: String?,
+    activeRedirect: ProxyViewModel.ActiveRedirect?,
+    expectedRedirect: Pair<String, String>,
     onTargetChange: (String) -> Unit,
     transparentHint: String,
     isIptablesEnabled: Boolean,
@@ -300,14 +299,23 @@ private fun ProxyMethodsCard(
                 label = "Target app",
                 allAppsOption = "All apps"
             )
-            if (activeTarget != null) {
-                val name = apps.firstOrNull { it.packageName == activeTarget }?.name ?: activeTarget
+            if (activeRedirect != null) {
+                val app = activeRedirect.app
+                val name = apps.firstOrNull { it.packageName == app }?.name ?: app
+                val destination = listOfNotNull(activeRedirect.http, activeRedirect.https).distinct().joinToString(" and ")
                 Text(
-                    text = if (activeTarget.isEmpty()) "● Redirecting every app" else "● Redirecting only $name",
+                    text = "● Redirecting ${if (app.isEmpty()) "every app" else "only $name"} to $destination",
                     color = Color(0xFF4CAF50),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium
                 )
+                if (activeRedirect.http to activeRedirect.https != expectedRedirect) {
+                    Text(
+                        text = "The address above has changed: turn the proxy off and on to use it.",
+                        color = Color(0xFFFFAA00),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -414,75 +422,6 @@ private fun CertificateCard(
                 enabled = !isLoading && hasStagedCa,
                 onCheckedChange = onReinstallOnBootChange
             )
-        }
-    }
-}
-
-/**
- * Log panel for the proxy screen — identical in concept to the Frida log panel.
- * Has an extra Refresh button to re-check proxy status.
- */
-@Composable
-private fun ProxyLogPanel(
-    logs: List<String>,
-    onClear: () -> Unit,
-    onRefresh: () -> Unit
-) {
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) {
-            listState.animateScrollToItem(logs.size - 1)
-        }
-    }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Log",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Row {
-                    TextButton(onClick = onRefresh) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Refresh")
-                    }
-                    TextButton(onClick = onClear) { Text("Clear") }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(200.dp)
-                    .background(Color(0xFF1A1A1A), MaterialTheme.shapes.small)
-                    .padding(8.dp)
-            ) {
-                if (logs.isEmpty()) {
-                    Text("No logs yet...", color = Color(0xFF666666), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                } else {
-                    LazyColumn(state = listState) {
-                        items(logs) { line ->
-                            Text(
-                                text = line,
-                                color = Color(0xFF00FF00),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }

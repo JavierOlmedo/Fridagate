@@ -4,10 +4,13 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.hackpuntes.fridagate.data.AppPreferences
+import com.hackpuntes.fridagate.ui.components.BusyTracker
+import com.hackpuntes.fridagate.ui.components.OperationLog
 import com.hackpuntes.fridagate.utils.InputValidator
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ProxyTool
 import com.hackpuntes.fridagate.utils.ProxyUtils
+import com.hackpuntes.fridagate.utils.RootUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,13 +56,16 @@ class ProxyViewModel(context: Context) : ViewModel() {
     private val _burpIp = MutableStateFlow(AppPreferences.DEFAULT_BURP_IP)
     val burpIp: StateFlow<String> = _burpIp.asStateFlow()
 
+    // The ports are kept as typed: with an Int, an empty field could not be shown, and it was
+    // impossible to delete the last digit
+
     /** Burp listener port that receives redirected HTTP (port 80) traffic */
-    private val _httpPort = MutableStateFlow(AppPreferences.DEFAULT_HTTP_PORT)
-    val httpPort: StateFlow<Int> = _httpPort.asStateFlow()
+    private val _httpPort = MutableStateFlow(AppPreferences.DEFAULT_HTTP_PORT.toString())
+    val httpPort: StateFlow<String> = _httpPort.asStateFlow()
 
     /** Burp listener port that receives redirected HTTPS (port 443) traffic */
-    private val _httpsPort = MutableStateFlow(AppPreferences.DEFAULT_HTTPS_PORT)
-    val httpsPort: StateFlow<Int> = _httpsPort.asStateFlow()
+    private val _httpsPort = MutableStateFlow(AppPreferences.DEFAULT_HTTPS_PORT.toString())
+    val httpsPort: StateFlow<String> = _httpsPort.asStateFlow()
 
     // -------------------------------------------------------------------------
     // Proxy status state
@@ -74,11 +80,17 @@ class ProxyViewModel(context: Context) : ViewModel() {
     val targetPackage: StateFlow<String> = _targetPackage.asStateFlow()
 
     /**
-     * What the live rules redirect: null when inactive, "" for every app,
-     * otherwise the package name of the only redirected app
+     * The live redirect, which may not match the settings on screen.
+     *
+     * @param app   "" for every app, otherwise the package name of the only redirected app
+     * @param http  where TCP 80 goes, "ip:port"
+     * @param https where TCP 443 goes, "ip:port"
      */
-    private val _activeTarget = MutableStateFlow<String?>(null)
-    val activeTarget: StateFlow<String?> = _activeTarget.asStateFlow()
+    data class ActiveRedirect(val app: String, val http: String?, val https: String?)
+
+    /** What the live iptables rules do, or null when the redirect is off */
+    private val _activeRedirect = MutableStateFlow<ActiveRedirect?>(null)
+    val activeRedirect: StateFlow<ActiveRedirect?> = _activeRedirect.asStateFlow()
 
     /** Installed non-system apps, for the target picker */
     private val _installedApps = MutableStateFlow<List<InstalledApps.AppInfo>>(emptyList())
@@ -111,12 +123,12 @@ class ProxyViewModel(context: Context) : ViewModel() {
     val caReinstallOnBoot: StateFlow<Boolean> = _caReinstallOnBoot.asStateFlow()
 
     /** Whether a background operation is running (shows loading indicator) */
-    private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+    private val busy = BusyTracker()
+    val isLoading: StateFlow<Boolean> = busy.isBusy
 
     /** Log messages for the terminal-style log panel */
-    private val _logs = MutableStateFlow<List<String>>(emptyList())
-    val logs: StateFlow<List<String>> = _logs.asStateFlow()
+    private val log = OperationLog()
+    val logs: StateFlow<List<String>> = log.lines
 
     // -------------------------------------------------------------------------
     // Initialization
@@ -124,10 +136,14 @@ class ProxyViewModel(context: Context) : ViewModel() {
 
     init {
         // In order: the status checks need the saved Burp address, not the default one
-        viewModelScope.launch {
+        operation {
             loadSavedSettings()
             refreshStatus()
         }
+        loadInstalledApps()
+    }
+
+    private fun loadInstalledApps() {
         viewModelScope.launch {
             _installedApps.value = withContext(Dispatchers.IO) { InstalledApps.load(appContext) }
         }
@@ -145,52 +161,39 @@ class ProxyViewModel(context: Context) : ViewModel() {
      */
     private suspend fun loadSavedSettings() {
         _burpIp.value = prefs.burpIp.first()
-        _httpPort.value = prefs.burpHttpPort.first()
-        _httpsPort.value = prefs.burpHttpsPort.first()
+        _httpPort.value = prefs.burpHttpPort.first().toString()
+        _httpsPort.value = prefs.burpHttpsPort.first().toString()
         _targetPackage.value = prefs.proxyTargetPackage.first()
         _proxyTool.value = ProxyTool.fromName(prefs.proxyTool.first())
         _hasStagedCa.value = prefs.caHash.first().isNotEmpty()
         _caReinstallOnBoot.value = prefs.caReinstallOnBoot.first()
-        addLog("Settings loaded — ${_proxyTool.value.label}: ${_burpIp.value}:${_httpPort.value}")
+        log.add("Settings loaded — ${_proxyTool.value.label}: ${_burpIp.value}:${_httpPort.value}")
     }
 
     /**
      * Updates the Burp IP in memory and saves it to DataStore.
      *
-     * @param ip The new IP address string
+     * @param text The IP address as typed. Number keyboards have a comma instead of a dot in
+     *             some languages.
      */
-    fun updateBurpIp(ip: String) {
+    fun updateBurpIp(text: String) {
+        val ip = text.replace(',', '.').filterNot { it.isWhitespace() }
         _burpIp.value = ip
-        viewModelScope.launch {
-            prefs.saveBurpIp(ip)
-        }
+        _isBurpReachable.value = null // the last test was for another address
+        viewModelScope.launch { prefs.saveBurpIp(ip) }
     }
 
-    /**
-     * Updates the HTTP port in memory and saves it to DataStore.
-     * Converts the String from the text field to Int, ignoring invalid input.
-     *
-     * @param port The port number as a String (from the user's text field)
-     */
-    fun updateHttpPort(port: String) {
-        val portInt = port.toIntOrNull() ?: return // Ignore if not a valid number
-        _httpPort.value = portInt
-        viewModelScope.launch {
-            prefs.saveBurpHttpPort(portInt)
-        }
+    /** Updates the HTTP port as typed, and saves it once it is a valid port */
+    fun updateHttpPort(text: String) {
+        _httpPort.value = text.filter { it.isDigit() }.take(5)
+        _isBurpReachable.value = null
+        parsePort(_httpPort.value)?.let { port -> viewModelScope.launch { prefs.saveBurpHttpPort(port) } }
     }
 
-    /**
-     * Updates the HTTPS port in memory and saves it to DataStore.
-     *
-     * @param port The port number as a String
-     */
-    fun updateHttpsPort(port: String) {
-        val portInt = port.toIntOrNull() ?: return
-        _httpsPort.value = portInt
-        viewModelScope.launch {
-            prefs.saveBurpHttpsPort(portInt)
-        }
+    /** Updates the HTTPS port as typed, and saves it once it is a valid port */
+    fun updateHttpsPort(text: String) {
+        _httpsPort.value = text.filter { it.isDigit() }.take(5)
+        parsePort(_httpsPort.value)?.let { port -> viewModelScope.launch { prefs.saveBurpHttpsPort(port) } }
     }
 
     // -------------------------------------------------------------------------
@@ -201,12 +204,24 @@ class ProxyViewModel(context: Context) : ViewModel() {
      * Checks the current state of both proxy methods and of the CA certificate.
      * Called when the user taps Refresh.
      */
-    fun checkProxyStatus() {
-        viewModelScope.launch { refreshStatus() }
+    fun checkProxyStatus() = operation { refreshStatus() }
+
+    /**
+     * Called every time the tab is shown: the ViewModel outlives the tab, and the proxy may
+     * have been turned on or off from the Dashboard meanwhile. Says nothing in the log.
+     */
+    fun refreshQuietly() {
+        if (busy.isBusy.value) return
+        loadInstalledApps()
+        viewModelScope.launch {
+            if (!RootUtils.isRootAvailable()) return@launch
+            updateRedirectState()
+            _isSystemProxyEnabled.value = ProxyUtils.getSystemProxy() != null
+        }
     }
 
     private suspend fun refreshStatus() {
-        _isLoading.value = true
+        if (!hasRoot()) return
 
         // Check iptables rules
         val iptablesActive = updateRedirectState()
@@ -216,25 +231,23 @@ class ProxyViewModel(context: Context) : ViewModel() {
         _isSystemProxyEnabled.value = systemProxy != null
 
         // Check whether the system trusts the CA the proxy is serving now
-        val certInstalled = ProxyUtils.isCaCertInstalled(_proxyTool.value, _burpIp.value, _httpPort.value)
-        _isCertInstalled.value = certInstalled
-
-        val certText = when (certInstalled) {
+        updateCertState()
+        val certText = when (_isCertInstalled.value) {
             true -> "trusted"
             false -> "not installed"
             null -> "unknown (${_proxyTool.value.label} unreachable)"
         }
-        addLog("Proxy status — iptables: $iptablesActive, system: ${systemProxy ?: "none"}, CA: $certText")
-        _isLoading.value = false
+        log.add("Proxy status — iptables: $iptablesActive, system: ${systemProxy ?: "none"}, CA: $certText")
     }
 
     /** Changes the interception proxy and re-checks whether its CA is trusted */
     fun setProxyTool(tool: ProxyTool) {
         if (tool == _proxyTool.value) return
         _proxyTool.value = tool
-        viewModelScope.launch {
+        _isBurpReachable.value = null
+        operation {
             prefs.saveProxyTool(tool.name)
-            addLog("Proxy tool: ${tool.label}")
+            log.add("Proxy tool: ${tool.label}")
             refreshStatus()
         }
     }
@@ -244,7 +257,7 @@ class ProxyViewModel(context: Context) : ViewModel() {
         _caReinstallOnBoot.value = enabled
         viewModelScope.launch {
             prefs.saveCaReinstallOnBoot(enabled)
-            addLog(if (enabled) "The CA will be installed again at every boot" else "CA re-install at boot disabled")
+            log.add(if (enabled) "The CA will be installed again at every boot" else "CA re-install at boot disabled")
         }
     }
 
@@ -254,11 +267,12 @@ class ProxyViewModel(context: Context) : ViewModel() {
      */
     fun setTargetPackage(packageName: String) {
         _targetPackage.value = packageName
-        viewModelScope.launch {
+        operation {
             prefs.saveProxyTargetPackage(packageName)
             if (_isIptablesEnabled.value) {
-                addLog("Target changed — applying the iptables rules again")
-                toggleIptablesProxy(true)
+                log.add("Target changed — applying the iptables rules again")
+                burpAddress()?.let { enableIptables(it) }
+                updateRedirectState()
             }
         }
     }
@@ -272,46 +286,42 @@ class ProxyViewModel(context: Context) : ViewModel() {
      * @param enable true to enable, false to disable
      */
     fun toggleIptablesProxy(enable: Boolean) {
-        if (enable && !validateBurpSettings()) return
-        viewModelScope.launch {
-            _isLoading.value = true
-
-            if (enable) {
-                val target = _targetPackage.value
-                val targetUid = if (target.isEmpty()) null else InstalledApps.uidOf(appContext, target)
-                if (target.isNotEmpty() && targetUid == null) {
-                    addLog("ERROR: $target is not installed — choose another target app")
-                    _isLoading.value = false
-                    return@launch
-                }
-                val who = if (targetUid == null) "every app" else target
-                addLog("Enabling iptables proxy for $who → ${_burpIp.value}:${_httpPort.value}/${_httpsPort.value}...")
-                val result = ProxyUtils.enableIptablesProxy(
-                    burpIp = _burpIp.value,
-                    httpPort = _httpPort.value,
-                    httpsPort = _httpsPort.value,
-                    targetUid = targetUid
-                )
-                if (result.success) {
-                    addLog("iptables proxy enabled — TCP 80/443 of $who goes to ${_proxyTool.value.label}")
-                    addLog(_proxyTool.value.transparentHint)
-                    if (result.message.isNotEmpty()) addLog("WARNING: ${result.message}")
-                } else {
-                    addLog("ERROR: ${result.message}")
-                }
+        val address = if (enable) burpAddress() ?: return else null
+        operation {
+            if (!hasRoot()) return@operation
+            if (address != null) {
+                enableIptables(address)
             } else {
-                addLog("Disabling iptables proxy...")
+                log.add("Disabling iptables proxy...")
                 val result = ProxyUtils.disableIptablesProxy()
-                if (result.success) {
-                    addLog("iptables proxy disabled — traffic flows normally")
-                } else {
-                    addLog("ERROR: ${result.message}")
-                }
+                log.add(if (result.success) "iptables proxy disabled — traffic flows normally" else "ERROR: ${result.message}")
             }
-
             // Show what is really active, whatever the outcome
             updateRedirectState()
-            _isLoading.value = false
+        }
+    }
+
+    private suspend fun enableIptables(address: BurpAddress) {
+        val target = _targetPackage.value
+        val targetUid = if (target.isEmpty()) null else InstalledApps.uidOf(appContext, target)
+        if (target.isNotEmpty() && targetUid == null) {
+            log.add("ERROR: $target is not installed — choose another target app")
+            return
+        }
+        val who = if (targetUid == null) "every app" else target
+        log.add("Enabling iptables proxy for $who → ${address.ip}:${address.httpPort}/${address.httpsPort}...")
+        val result = ProxyUtils.enableIptablesProxy(
+            burpIp = address.ip,
+            httpPort = address.httpPort,
+            httpsPort = address.httpsPort,
+            targetUid = targetUid
+        )
+        if (result.success) {
+            log.add("iptables proxy enabled — TCP 80/443 of $who goes to ${_proxyTool.value.label}")
+            log.add(_proxyTool.value.transparentHint)
+            if (result.message.isNotEmpty()) log.add("WARNING: ${result.message}")
+        } else {
+            log.add("ERROR: ${result.message}")
         }
     }
 
@@ -321,30 +331,21 @@ class ProxyViewModel(context: Context) : ViewModel() {
      * @param enable true to set the system proxy, false to clear it
      */
     fun toggleSystemProxy(enable: Boolean) {
-        if (enable && !validateBurpSettings()) return
-        viewModelScope.launch {
-            _isLoading.value = true
-
-            if (enable) {
-                addLog("Setting system proxy → ${_burpIp.value}:${_httpPort.value}...")
-                val success = ProxyUtils.setSystemProxy(_burpIp.value, _httpPort.value)
-                if (success) {
-                    addLog("System proxy set — apps that respect it will use ${_proxyTool.value.label}")
-                } else {
-                    addLog("ERROR: Failed to set system proxy")
-                }
+        val address = if (enable) burpAddress() ?: return else null
+        operation {
+            if (!hasRoot()) return@operation
+            if (address != null) {
+                log.add("Setting system proxy → ${address.ip}:${address.httpPort}...")
+                val success = ProxyUtils.setSystemProxy(address.ip, address.httpPort)
+                log.add(
+                    if (success) "System proxy set — apps that respect it will use ${_proxyTool.value.label}"
+                    else "ERROR: Failed to set system proxy"
+                )
             } else {
-                addLog("Clearing system proxy...")
-                val success = ProxyUtils.clearSystemProxy()
-                if (success) {
-                    addLog("System proxy cleared")
-                } else {
-                    addLog("ERROR: Failed to clear system proxy")
-                }
+                log.add("Clearing system proxy...")
+                log.add(if (ProxyUtils.clearSystemProxy()) "System proxy cleared" else "ERROR: Failed to clear system proxy")
             }
-
             _isSystemProxyEnabled.value = ProxyUtils.getSystemProxy() != null
-            _isLoading.value = false
         }
     }
 
@@ -353,22 +354,18 @@ class ProxyViewModel(context: Context) : ViewModel() {
      * Updates _isBurpReachable with the result.
      */
     fun testBurpConnection() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            _isBurpReachable.value = null // Reset to "testing..." state
-            addLog("Testing connection to ${_burpIp.value}:${_httpPort.value}...")
-
-            val reachable = ProxyUtils.isBurpReachable(_burpIp.value, _httpPort.value)
+        val address = burpAddress() ?: return
+        operation {
+            _isBurpReachable.value = null
+            log.add("Testing connection to ${address.ip}:${address.httpPort}...")
+            val reachable = ProxyUtils.isBurpReachable(address.ip, address.httpPort)
             _isBurpReachable.value = reachable
 
             val label = _proxyTool.value.label
-            if (reachable) {
-                addLog("$label is reachable at ${_burpIp.value}:${_httpPort.value}")
-            } else {
-                addLog("Cannot reach $label — check the IP, the port and that it is running")
-            }
-
-            _isLoading.value = false
+            log.add(
+                if (reachable) "$label is reachable at ${address.ip}:${address.httpPort}"
+                else "Cannot reach $label — check the IP, the port and that it is running"
+            )
         }
     }
 
@@ -377,71 +374,87 @@ class ProxyViewModel(context: Context) : ViewModel() {
      * The certificate lives in memory: it is lost on reboot unless re-install at boot is on.
      */
     fun installCaCertificate() {
-        if (!validateBurpSettings()) return
-        viewModelScope.launch {
-            _isLoading.value = true
+        val address = burpAddress() ?: return
+        operation {
+            if (!hasRoot()) return@operation
             val tool = _proxyTool.value
-            addLog("Installing the ${tool.label} CA from ${tool.caUrl(_burpIp.value, _httpPort.value)}...")
+            log.add("Installing the ${tool.label} CA from ${tool.caUrl(address.ip, address.httpPort)}...")
 
-            val result = ProxyUtils.installCaCertificate(tool, _burpIp.value, _httpPort.value)
+            val result = ProxyUtils.installCaCertificate(tool, address.ip, address.httpPort)
 
             if (result.hash != null) {
                 prefs.saveCaHash(result.hash)
                 _hasStagedCa.value = true
             }
             if (result.success) {
-                addLog(result.message)
-                addLog("Restart target apps so they load the new CA")
-                if (!_caReinstallOnBoot.value) addLog("Not persistent: install it again after a reboot, or enable re-install at boot")
+                log.add(result.message)
+                log.add("Restart target apps so they load the new CA")
+                if (!_caReinstallOnBoot.value) log.add("Not persistent: install it again after a reboot, or enable re-install at boot")
             } else {
-                addLog("ERROR: ${result.message}")
+                log.add("ERROR: ${result.message}")
             }
-
-            _isCertInstalled.value = ProxyUtils.isCaCertInstalled(tool, _burpIp.value, _httpPort.value)
-            _isLoading.value = false
+            updateCertState()
         }
     }
 
     /** Clears all log entries */
-    fun clearLogs() {
-        _logs.value = emptyList()
-        addLog("Logs cleared")
-    }
+    fun clearLogs() = log.clear()
 
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
 
+    /** Runs [block] in the background with the screen marked as busy */
+    private fun operation(block: suspend () -> Unit) {
+        viewModelScope.launch { busy.track(block) }
+    }
+
+    /** Without root every command below would fail one by one: say it once and stop */
+    private suspend fun hasRoot(): Boolean {
+        val available = RootUtils.isRootAvailable()
+        if (!available) log.add("ERROR: Root access not available")
+        return available
+    }
+
+    private suspend fun updateCertState() {
+        _isCertInstalled.value = parsePort(_httpPort.value)?.let { port ->
+            ProxyUtils.isCaCertInstalled(_proxyTool.value, _burpIp.value, port)
+        }
+    }
+
     /** Reads the live iptables rules into the UI state. Returns whether the redirect is on. */
     private suspend fun updateRedirectState(): Boolean {
         val state = ProxyUtils.redirectState()
         _isIptablesEnabled.value = state.active
-        _activeTarget.value = when {
-            !state.active -> null
-            state.targetUid == null -> ""
-            else -> withContext(Dispatchers.IO) { InstalledApps.packageOf(appContext, state.targetUid) }
-                ?: "uid ${state.targetUid}"
-        }
+        _activeRedirect.value = if (!state.active) null else ActiveRedirect(
+            app = when (state.targetUid) {
+                null -> ""
+                else -> withContext(Dispatchers.IO) { InstalledApps.packageOf(appContext, state.targetUid) }
+                    ?: "uid ${state.targetUid}"
+            },
+            http = state.http,
+            https = state.https
+        )
         return state.active
     }
 
-    /** Logs an error and returns false if the Burp IP or ports are not usable */
-    private fun validateBurpSettings(): Boolean {
-        if (!InputValidator.isValidIpv4(_burpIp.value)) {
-            addLog("ERROR: '${_burpIp.value}' is not a valid IPv4 address")
-            return false
+    private data class BurpAddress(val ip: String, val httpPort: Int, val httpsPort: Int)
+
+    /** The address on screen, or null (with an error in the log) if it isn't usable */
+    private fun burpAddress(): BurpAddress? {
+        val ip = _burpIp.value
+        if (!InputValidator.isValidIpv4(ip)) {
+            log.add("ERROR: '$ip' is not a valid IPv4 address")
+            return null
         }
-        if (!InputValidator.isValidPort(_httpPort.value) || !InputValidator.isValidPort(_httpsPort.value)) {
-            addLog("ERROR: Ports must be between 1 and 65535")
-            return false
+        val httpPort = parsePort(_httpPort.value)
+        val httpsPort = parsePort(_httpsPort.value)
+        if (httpPort == null || httpsPort == null) {
+            log.add("ERROR: Ports must be between 1 and 65535")
+            return null
         }
-        return true
+        return BurpAddress(ip, httpPort, httpsPort)
     }
 
-    /** Appends a timestamped message to the log list */
-    private fun addLog(message: String) {
-        val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
-            .format(java.util.Date())
-        _logs.value = _logs.value + "[$time] $message"
-    }
+    private fun parsePort(text: String): Int? = text.toIntOrNull()?.takeIf { InputValidator.isValidPort(it) }
 }
