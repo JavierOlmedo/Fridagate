@@ -1,5 +1,6 @@
 # --- Gradle & Build Artifacts ---
 .gradle/
+.kotlin/
 build/
 /build
 captures/

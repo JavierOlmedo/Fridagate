@@ -29,7 +29,7 @@ jobs:
         run: |
           version=$(grep '^appVersion=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')
           if [ "v$version" != "$TAG" ]; then
-            echo "::error::Release tag $TAG does not match appVersion=$version in gradle.properties. Run bumpPatch, push, and publish the release again."
+            echo "::error::Release tag $TAG does not match appVersion=$version in gradle.properties. Run bumpVersion, push, and publish the release again."
             exit 1
           fi
 

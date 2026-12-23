@@ -4,13 +4,13 @@ plugins {
 }
 
 // The version is defined once, as appVersion in gradle.properties.
-// versionCode is derived from it (MAJOR * 10000 + MINOR * 100 + PATCH), so 1.0.4 -> 10004
-// and it always grows when the version does.
+// versionCode is derived from it (YEAR * 10000 + MONTH * 100 + NUMBER), so 2026.12.1 -> 20261201
+// and it always grows when the version does. Up to 1.1.0 (10100) versions were MAJOR.MINOR.PATCH.
 val appVersion: String = providers.gradleProperty("appVersion").get()
 val appVersionCode: Int = run {
     val parts = appVersion.split(".").map { it.toIntOrNull() }
     require(parts.size == 3 && parts.all { it != null && it >= 0 } && parts[1]!! < 100 && parts[2]!! < 100) {
-        "appVersion must look like 1.2.3 (minor and patch below 100), got '$appVersion'"
+        "appVersion must look like 2026.12.1 (month and number below 100), got '$appVersion'"
     }
     parts[0]!! * 10_000 + parts[1]!! * 100 + parts[2]!!
 }
