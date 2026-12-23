@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
 
     <style name="Theme.Fridagate" parent="android:Theme.Material.NoActionBar">
         <!-- Shown for a moment before Compose draws: the background of the dark theme -->
         <item name="android:windowBackground">#0D1117</item>
+        <!-- Android 12+ shows the icon on its own background, black unless it is set here -->
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">#0D1117</item>
     </style>
 </resources>

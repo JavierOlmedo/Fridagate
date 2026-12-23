@@ -77,7 +77,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         // then draw it manually onto a Bitmap via Canvas.
         val iconBitmap = remember {
             val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
-            val bmp = createBitmap(192, 192)
+            val bmp = createBitmap(384, 384)
             val canvas = Canvas(bmp)
             drawable?.setBounds(0, 0, canvas.width, canvas.height)
             drawable?.draw(canvas)

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 215" role="img" aria-label="Fridagate">
+  <path fill="none" stroke="#008A6F" stroke-width="17" d="M37 158 Q100 70 163 158"/>
+  <path fill="#008A6F" d="M31 112 H43 A5 5 0 0 1 48 117 V169 A5 5 0 0 1 43 174 H31 A5 5 0 0 1 26 169 V117 A5 5 0 0 1 31 112 Z"/>
+  <path fill="#008A6F" d="M157 112 H169 A5 5 0 0 1 174 117 V169 A5 5 0 0 1 169 174 H157 A5 5 0 0 1 152 169 V117 A5 5 0 0 1 157 112 Z"/>
+  <path fill="#00E5BE" d="M71.5 60 L71.5 103.09 L75.75 101.25 L80 99.72 L84.25 98.5 L88.5 97.56 L88.5 60 Z"/>
+  <path fill="#00E5BE" d="M71.5 153 L71.5 144.93 L75.75 141.38 L80 138.35 L84.25 135.81 L88.5 133.83 L88.5 153 Z"/>
+  <path fill="#00E5BE" d="M158 14 A14 14 0 1 1 158 42 A14 14 0 1 1 158 14 Z"/>
+  <path fill="none" stroke="#00E5BE" stroke-width="17" stroke-linecap="butt" stroke-linejoin="round" d="M80 62 V58 Q80 28 110 28 H154"/>
+  <path fill="none" stroke="#00E5BE" stroke-width="17" stroke-linecap="round" stroke-linejoin="round" d="M80 153 C80 175 68 189 46 193"/>
+  <path fill="none" stroke="#00E5BE" stroke-width="17" stroke-linecap="round" stroke-linejoin="round" d="M86 76 H158"/>
+  <path fill="none" stroke="#00E5BE" stroke-width="17" stroke-linecap="round" stroke-linejoin="round" d="M142 57 L161 76 L142 95"/>
+</svg>

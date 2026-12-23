@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The logo: a circuit F whose middle arm is an arrow, over a bridge. Also the themed icon of
+     Android 13, which only looks at the shape. The source drawing is assets/fridagate-logo.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.2664"
+        android:scaleY="0.2664"
+        android:translateX="27.36"
+        android:translateY="25.76">
+        <path
+            android:pathData="M37 158 Q100 70 163 158"
+            android:strokeColor="#008A6F"
+            android:strokeWidth="17"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round"/>
+        <path
+            android:fillColor="#008A6F"
+            android:pathData="M31 112 H43 A5 5 0 0 1 48 117 V169 A5 5 0 0 1 43 174 H31 A5 5 0 0 1 26 169 V117 A5 5 0 0 1 31 112 Z"/>
+        <path
+            android:fillColor="#008A6F"
+            android:pathData="M157 112 H169 A5 5 0 0 1 174 117 V169 A5 5 0 0 1 169 174 H157 A5 5 0 0 1 152 169 V117 A5 5 0 0 1 157 112 Z"/>
+        <path
+            android:fillColor="#00E5BE"
+            android:pathData="M71.5 60 L71.5 103.09 L75.75 101.25 L80 99.72 L84.25 98.5 L88.5 97.56 L88.5 60 Z"/>
+        <path
+            android:fillColor="#00E5BE"
+            android:pathData="M71.5 153 L71.5 144.93 L75.75 141.38 L80 138.35 L84.25 135.81 L88.5 133.83 L88.5 153 Z"/>
+        <path
+            android:fillColor="#00E5BE"
+            android:pathData="M158 14 A14 14 0 1 1 158 42 A14 14 0 1 1 158 14 Z"/>
+        <path
+            android:pathData="M80 62 V58 Q80 28 110 28 H154"
+            android:strokeColor="#00E5BE"
+            android:strokeWidth="17"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round"/>
+        <path
+            android:pathData="M80 153 C80 175 68 189 46 193"
+            android:strokeColor="#00E5BE"
+            android:strokeWidth="17"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"/>
+        <path
+            android:pathData="M86 76 H158"
+            android:strokeColor="#00E5BE"
+            android:strokeWidth="17"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"/>
+        <path
+            android:pathData="M142 57 L161 76 L142 95"
+            android:strokeColor="#00E5BE"
+            android:strokeWidth="17"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"/>
+    </group>
+</vector>
