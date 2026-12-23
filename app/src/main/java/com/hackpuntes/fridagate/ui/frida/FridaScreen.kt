@@ -13,7 +13,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -23,6 +22,10 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.ui.components.LoadingOverlay
 import com.hackpuntes.fridagate.ui.components.LogPanel
+import com.hackpuntes.fridagate.ui.components.PanelCard
+import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import com.hackpuntes.fridagate.ui.theme.accentButtonColors
+import com.hackpuntes.fridagate.ui.theme.dangerButtonColors
 import com.hackpuntes.fridagate.utils.FridaServerConfig
 import com.hackpuntes.fridagate.utils.FridaUtils
 
@@ -162,7 +165,7 @@ fun FridaScreen(
  */
 @Composable
 private fun DeviceInfoCard(isRootAvailable: Boolean) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 text = "Device",
@@ -202,7 +205,7 @@ private fun StatusCard(
     activeFlags: String,
     config: FridaServerConfig
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 text = "Server Status",
@@ -234,7 +237,7 @@ private fun StatusCard(
  *
  * @param label   The left-side label (e.g., "Installed")
  * @param value   The right-side value (e.g., "Yes")
- * @param isActive Whether to use green (true) or red (false) for the value
+ * @param isActive Whether to use the accent (true) or red (false) for the value
  */
 @Composable
 private fun StatusRow(label: String, value: String, isActive: Boolean) {
@@ -246,8 +249,7 @@ private fun StatusRow(label: String, value: String, isActive: Boolean) {
         Text(
             text = value,
             fontWeight = FontWeight.Bold,
-            // Green when active, red when inactive
-            color = if (isActive) Color(0xFF4CAF50) else Color(0xFFF44336)
+            color = FridagateTheme.colors.status(isActive)
         )
     }
 }
@@ -278,7 +280,7 @@ private fun StealthCard(
     var port by remember(config.port) { mutableStateOf(config.port.toString()) }
     val changed = name != config.name || port != config.port.toString()
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -326,7 +328,8 @@ private fun StealthCard(
             Button(
                 onClick = { onApply(name, port) },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = enabled && changed
+                enabled = enabled && changed,
+                colors = accentButtonColors()
             ) { Text("Apply") }
         }
     }
@@ -352,7 +355,7 @@ private fun VersionSelector(
     // Controls whether the custom version input dialog is shown
     var showCustomDialog by remember { mutableStateOf(false) }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 text = "Version to Install",
@@ -467,7 +470,7 @@ private fun ActionButtons(
     onUninstall: () -> Unit,
     onRefresh: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -482,7 +485,8 @@ private fun ActionButtons(
             Button(
                 onClick = onInstall,
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !isLoading && isRootAvailable
+                enabled = !isLoading && isRootAvailable,
+                colors = accentButtonColors()
             ) {
                 Text("Install / Update Frida Server")
             }
@@ -498,9 +502,7 @@ private fun ActionButtons(
                         onClick = onStart,
                         modifier = Modifier.weight(1f),
                         enabled = !isLoading && !isRunning,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF4CAF50) // Green
-                        )
+                        colors = accentButtonColors()
                     ) { Text("Start") }
 
                     // Stop button — disabled when not running
@@ -508,9 +510,7 @@ private fun ActionButtons(
                         onClick = onStop,
                         modifier = Modifier.weight(1f),
                         enabled = !isLoading && isRunning,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFF44336) // Red
-                        )
+                        colors = dangerButtonColors()
                     ) { Text("Stop") }
                 }
 
@@ -588,7 +588,7 @@ private fun CustomFlagsDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(flags) }) { Text("Start") }
+            Button(onClick = { onConfirm(flags) }, colors = accentButtonColors()) { Text("Start") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

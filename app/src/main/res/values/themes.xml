@@ -3,6 +3,6 @@
 
     <style name="Theme.Fridagate" parent="android:Theme.Material.NoActionBar">
         <!-- Shown for a moment before Compose draws: the background of the dark theme -->
-        <item name="android:windowBackground">#080D18</item>
+        <item name="android:windowBackground">#0D1117</item>
     </style>
 </resources>

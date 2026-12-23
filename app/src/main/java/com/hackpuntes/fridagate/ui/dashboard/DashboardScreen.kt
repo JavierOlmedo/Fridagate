@@ -8,7 +8,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -23,6 +22,10 @@ import com.hackpuntes.fridagate.ui.components.BusyTracker
 import com.hackpuntes.fridagate.ui.components.LoadingOverlay
 import com.hackpuntes.fridagate.ui.components.LogPanel
 import com.hackpuntes.fridagate.ui.components.OperationLog
+import com.hackpuntes.fridagate.ui.components.PanelCard
+import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import com.hackpuntes.fridagate.ui.theme.accentButtonColors
+import com.hackpuntes.fridagate.ui.theme.dangerButtonColors
 import com.hackpuntes.fridagate.utils.FridaUtils
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ProxyTool
@@ -349,7 +352,7 @@ private fun StatusOverviewCard(
     isSystemProxySet: Boolean,
     isBurpReachable: Boolean
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -400,14 +403,14 @@ private fun StatusIndicatorRow(
             // Colored dot indicator
             Text(
                 text = "●",
-                color = if (active) Color(0xFF4CAF50) else Color(0xFFF44336),
+                color = FridagateTheme.colors.status(active),
                 fontSize = 12.sp
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = if (active) activeText else inactiveText,
                 fontWeight = FontWeight.Bold,
-                color = if (active) Color(0xFF4CAF50) else Color(0xFFF44336),
+                color = FridagateTheme.colors.status(active),
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -424,7 +427,7 @@ private fun OneTabActionsCard(
     onDeactivateAll: () -> Unit,
     onRefresh: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -441,12 +444,12 @@ private fun OneTabActionsCard(
             )
             Spacer(modifier = Modifier.height(4.dp))
 
-            // ACTIVATE ALL — green, prominent
+            // ACTIVATE ALL — the accent, prominent
             Button(
                 onClick = onActivateAll,
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !isLoading,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
+                colors = accentButtonColors()
             ) {
                 Text(
                     text = "▶  ACTIVATE ALL",
@@ -460,7 +463,7 @@ private fun OneTabActionsCard(
                 onClick = onDeactivateAll,
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !isLoading,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF44336))
+                colors = dangerButtonColors()
             ) {
                 Text(
                     text = "■  DEACTIVATE ALL",

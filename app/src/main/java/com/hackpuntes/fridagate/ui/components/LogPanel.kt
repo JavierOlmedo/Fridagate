@@ -27,15 +27,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.hackpuntes.fridagate.ui.theme.TerminalColors
 
 /**
- * Terminal-style log, shared by every tab: green text on a dark background.
+ * Terminal-style log, shared by every tab: accent text on a dark background, also in the light theme.
  *
  * @param onRefresh If set, adds a Refresh button to the header
  */
@@ -57,7 +57,7 @@ fun LogPanel(
         if (logs.isNotEmpty()) listState.animateScrollToItem(logs.size - 1)
     }
 
-    Card(modifier = modifier.fillMaxWidth()) {
+    PanelCard(modifier = modifier) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -83,17 +83,17 @@ fun LogPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(height)
-                    .background(Color(0xFF1A1A1A), MaterialTheme.shapes.small)
+                    .background(TerminalColors.background, MaterialTheme.shapes.small)
                     .padding(8.dp)
             ) {
                 if (logs.isEmpty()) {
-                    Text("No logs yet...", color = Color(0xFF666666), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    Text("No logs yet...", color = TerminalColors.hint, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 } else {
                     LazyColumn(state = listState) {
                         items(logs) { line ->
                             Text(
                                 text = line,
-                                color = Color(0xFF00FF00),
+                                color = TerminalColors.log,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp
@@ -118,7 +118,7 @@ fun LoadingOverlay(isLoading: Boolean, status: String? = null) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.4f)),
+            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.4f)),
         contentAlignment = Alignment.Center
     ) {
         Column(

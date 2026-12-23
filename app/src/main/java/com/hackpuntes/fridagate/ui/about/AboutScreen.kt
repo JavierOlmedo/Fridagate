@@ -31,7 +31,10 @@ import androidx.core.net.toUri
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.BuildConfig
 import com.hackpuntes.fridagate.R
+import com.hackpuntes.fridagate.ui.components.PanelCard
 import com.hackpuntes.fridagate.ui.components.copyToClipboard
+import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import com.hackpuntes.fridagate.ui.theme.accentButtonColors
 import com.hackpuntes.fridagate.utils.Diagnostics
 
 /**
@@ -93,7 +96,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
             text = "🪝 Fridagate",
             fontSize = 28.sp,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary
+            color = FridagateTheme.colors.accentDisplay
         )
         Text(
             // Comes from appVersion in gradle.properties, nothing to edit here
@@ -105,7 +108,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         HorizontalDivider()
 
         // ── Description ───────────────────────────────────────────────────────
-        Card(modifier = Modifier.fillMaxWidth()) {
+        PanelCard {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -129,7 +132,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         }
 
         // ── Author ────────────────────────────────────────────────────────────
-        Card(modifier = Modifier.fillMaxWidth()) {
+        PanelCard {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -170,7 +173,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         }
 
         // ── Links ─────────────────────────────────────────────────────────────
-        Card(modifier = Modifier.fillMaxWidth()) {
+        PanelCard {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -213,7 +216,7 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         )
 
         // ── License ───────────────────────────────────────────────────────────
-        Card(modifier = Modifier.fillMaxWidth()) {
+        PanelCard {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -236,11 +239,9 @@ fun AboutScreen(viewModel: AboutViewModel = viewModel()) {
         }
 
         // ── Disclaimer ────────────────────────────────────────────────────────
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.errorContainer
-            )
+        PanelCard(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            borderColor = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.4f)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
@@ -314,7 +315,7 @@ private fun DiagnosticsCard(
     onRun: () -> Unit,
     onCopy: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -364,6 +365,7 @@ private fun DiagnosticsCard(
                 Button(
                     onClick = onRun,
                     enabled = !isRunning,
+                    colors = accentButtonColors(),
                     modifier = Modifier.weight(1f)
                 ) {
                     if (isRunning) {

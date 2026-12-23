@@ -1,127 +1,114 @@
 package com.hackpuntes.fridagate.ui.theme
 
+import androidx.compose.material3.ButtonColors
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 
 /**
- * Fridagate uses the dark hacker theme by default; the button in the top bar switches to the
- * light one.
+ * Maps the palette to the Material3 roles, so every Material component picks it up:
  *
- * Material3 darkColorScheme maps our custom colors to semantic roles:
- *
- *  primary          → main interactive color (buttons, active tabs, icons)
- *  onPrimary        → text/icon color ON TOP of primary colored elements
- *  primaryContainer → background of highlighted containers (e.g., selected chip)
- *  onPrimaryContainer → text on primaryContainer
- *
- *  secondary        → secondary actions and accents
- *  onSecondary      → text on secondary elements
- *
- *  background       → the screen background
- *  onBackground     → text drawn directly on background
- *
- *  surface          → card / sheet / dialog backgrounds
- *  onSurface        → text on surface elements
- *  surfaceContainer* → what Material3 really paints cards (Highest), menus and the bottom
- *                     bar (plain) and dialogs (High) with. They don't derive from surface:
- *                     left out, everything above came out in Material's default grey
- *  surfaceVariant   → slightly different surface (e.g., input field background)
- *  onSurfaceVariant → muted text on surface (subtitles, placeholders)
- *
- *  error            → error states, destructive actions
- *  onError          → text on error elements
- *  errorContainer   → background of error banners/cards
- *  onErrorContainer → text on error containers
+ *  primary / secondary → text buttons, focused fields, the selected tab. It is the shade of the
+ *                       accent that can be read as text, so filled buttons and switches don't
+ *                       use it: they take [accentButtonColors] and [accentSwitchColors]
+ *  *Container         → highlighted containers and the pill of the selected tab
+ *  background         → the screen, the top bar included
+ *  surface            → cards, menus and the bottom bar
+ *  surfaceContainer*  → what Material3 really paints cards (Highest), menus and the bottom
+ *                       bar (plain) and dialogs (High) with. They don't derive from surface:
+ *                       left out, everything above comes out in Material's default grey
+ *  onSurfaceVariant   → muted text (subtitles, placeholders)
+ *  outline            → border of text fields. outlineVariant: dividers, cards, outlined buttons
  */
-private val HackerColorScheme = darkColorScheme(
-    // ── Primary — electric cyan ──────────────────────────────────────────────
-    primary              = CyanPrimary,       // #00D4FF — buttons, active indicators
-    onPrimary            = BackgroundDark,    // Dark text on cyan buttons (readable)
-    primaryContainer     = SurfaceVariant,    // Container highlighted with primary
-    onPrimaryContainer   = CyanPrimary,       // Cyan text inside primary containers
+private fun FridagateColors.toColorScheme(base: ColorScheme) = base.copy(
+    primary              = accentText,
+    onPrimary            = surface,
+    primaryContainer     = accentSoft,
+    onPrimaryContainer   = accentText,
 
-    // ── Secondary — blue ─────────────────────────────────────────────────────
-    secondary            = BluePrimary,       // #0070FF — secondary buttons, links
-    onSecondary          = TextPrimary,       // White text on blue
-    secondaryContainer   = SurfaceVariant,
-    onSecondaryContainer = BluePrimary,
+    secondary            = accentText,
+    onSecondary          = surface,
+    secondaryContainer   = accentSoft,
+    onSecondaryContainer = accentText,
 
-    // ── Tertiary — green (status/success) ────────────────────────────────────
-    tertiary             = GreenSuccess,      // #00FF88 — success indicators
-    onTertiary           = BackgroundDark,
-    tertiaryContainer    = SurfaceVariant,
-    onTertiaryContainer  = GreenSuccess,
+    tertiary             = accentText,
+    onTertiary           = surface,
+    tertiaryContainer    = accentSoft,
+    onTertiaryContainer  = accentText,
 
-    // ── Backgrounds ──────────────────────────────────────────────────────────
-    background           = BackgroundDark,    // #080D18 — deepest navy black
-    onBackground         = TextPrimary,       // White text on background
+    background           = background,
+    onBackground         = text,
 
-    // ── Surfaces (cards, sheets, dialogs) ────────────────────────────────────
-    surface              = SurfaceDark,       // #0F1623 — card backgrounds
-    onSurface            = TextPrimary,       // White text on cards
-    surfaceVariant       = SurfaceVariant,    // #141C2E — input fields, chips
-    onSurfaceVariant     = TextSecondary,     // #8A9BC0 — muted/subtitle text
-    surfaceContainerLowest  = BackgroundDark,
-    surfaceContainerLow     = SurfaceDark,
-    surfaceContainer        = SurfaceDark,    // Bottom bar, menus
-    surfaceContainerHigh    = SurfaceVariant, // Dialogs
-    surfaceContainerHighest = SurfaceDark,    // Cards
+    surface              = surface,
+    onSurface            = text,
+    surfaceVariant       = surfaceRaised,
+    onSurfaceVariant     = textMuted,
+    surfaceTint          = surface,
+    surfaceBright        = surface,
+    surfaceDim           = background,
+    surfaceContainerLowest  = surface,
+    surfaceContainerLow     = surface,
+    surfaceContainer        = surface,
+    surfaceContainerHigh    = surface,
+    surfaceContainerHighest = surface,
 
-    // ── Errors ───────────────────────────────────────────────────────────────
-    error                = RedError,          // #FF3B5C — error text and icons
-    onError              = TextPrimary,
-    errorContainer       = Color(0xFF2A0A12), // Very dark red — error card bg
-    onErrorContainer     = RedError,
+    error                = danger,
+    onError              = onDanger,
+    errorContainer       = dangerSoft,
+    onErrorContainer     = danger,
 
-    // ── Outlines & dividers ──────────────────────────────────────────────────
-    outline              = BorderColor,       // #1E2D45 — card borders, dividers
-    outlineVariant       = BorderColor
+    outline              = field,
+    outlineVariant       = border
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary              = CyanPrimaryDark,
-    onPrimary            = Color.White,
-    primaryContainer     = Color(0xFFE0F7FF),
-    onPrimaryContainer   = CyanPrimaryDark,
+private val DarkColorScheme  = DarkColors.toColorScheme(darkColorScheme())
+private val LightColorScheme = LightColors.toColorScheme(lightColorScheme())
 
-    secondary            = BluePrimaryDark,
-    onSecondary          = Color.White,
-    secondaryContainer   = Color(0xFFDDE8FF),
-    onSecondaryContainer = BluePrimaryDark,
+private val LocalFridagateColors = staticCompositionLocalOf { DarkColors }
 
-    tertiary             = Color(0xFF007A42),
-    onTertiary           = Color.White,
+/** The colors of the current theme that Material has no role for: `FridagateTheme.colors.warning` */
+object FridagateTheme {
+    val colors: FridagateColors
+        @Composable @ReadOnlyComposable get() = LocalFridagateColors.current
+}
 
-    background           = Color(0xFFF4F6FA),
-    onBackground         = Color(0xFF0D1117),
+/** Dark by default. The button in the top bar switches between the two and it is remembered. */
+@Composable
+fun FridagateTheme(darkTheme: Boolean = true, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalFridagateColors provides if (darkTheme) DarkColors else LightColors) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+            typography = Typography,
+            content = content
+        )
+    }
+}
 
-    surface              = Color.White,
-    onSurface            = Color(0xFF0D1117),
-    surfaceVariant       = Color(0xFFE8EDF5),
-    onSurfaceVariant     = Color(0xFF4A5568),
-    surfaceContainerLowest  = Color.White,
-    surfaceContainerLow     = Color.White,
-    surfaceContainer        = Color.White,
-    surfaceContainerHigh    = Color.White,
-    surfaceContainerHighest = Color.White,
+/** Main buttons: the accent as a fill, with dark text on it in both themes */
+@Composable
+fun accentButtonColors(): ButtonColors = ButtonDefaults.buttonColors(
+    containerColor = FridagateTheme.colors.accent,
+    contentColor   = FridagateTheme.colors.onAccent
+)
 
-    error                = RedError,
-    onError              = Color.White,
-    errorContainer       = Color(0xFFFFE8EC),
-    onErrorContainer     = Color(0xFF9B1C34),
-
-    outline              = Color(0xFFCDD5E0),
-    outlineVariant       = Color(0xFFE8EDF5)
+/** Buttons that stop or turn something off */
+@Composable
+fun dangerButtonColors(): ButtonColors = ButtonDefaults.buttonColors(
+    containerColor = FridagateTheme.colors.dangerFill,
+    contentColor   = FridagateTheme.colors.onDanger
 )
 
 @Composable
-fun FridagateTheme(darkTheme: Boolean = true, content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = if (darkTheme) HackerColorScheme else LightColorScheme,
-        typography = Typography,
-        content = content
-    )
-}
+fun accentSwitchColors(): SwitchColors = SwitchDefaults.colors(
+    checkedTrackColor   = FridagateTheme.colors.accent,
+    checkedThumbColor   = FridagateTheme.colors.onAccent,
+    uncheckedTrackColor = FridagateTheme.colors.surfaceRaised
+)

@@ -23,7 +23,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +33,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.ui.components.AppPicker
 import com.hackpuntes.fridagate.ui.components.LoadingOverlay
 import com.hackpuntes.fridagate.ui.components.LogPanel
+import com.hackpuntes.fridagate.ui.components.PanelCard
+import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import com.hackpuntes.fridagate.ui.theme.TerminalColors
+import com.hackpuntes.fridagate.ui.theme.accentButtonColors
+import com.hackpuntes.fridagate.ui.theme.accentSwitchColors
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ScriptUtils
 import kotlinx.coroutines.Dispatchers
@@ -75,9 +79,9 @@ fun ExtrasScreen() {
         ) {
 
             // ── Beta warning banner ────────────────────────────────────────────
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0))
+            PanelCard(
+                containerColor = FridagateTheme.colors.warningSoft,
+                borderColor = FridagateTheme.colors.warning.copy(alpha = 0.4f)
             ) {
                 Row(
                     modifier = Modifier.padding(12.dp),
@@ -87,21 +91,21 @@ fun ExtrasScreen() {
                     Icon(
                         imageVector = Icons.Default.Warning,
                         contentDescription = null,
-                        tint = Color(0xFFE65100),
+                        tint = FridagateTheme.colors.warning,
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
                         text = "Experimental — some apps may not work. Report issues at github.com/JavierOlmedo/Fridagate/issues",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFE65100)
+                        color = FridagateTheme.colors.warning
                     )
                 }
             }
 
             // ── Banner ─────────────────────────────────────────────────────────
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            PanelCard(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                borderColor = FridagateTheme.colors.accent.copy(alpha = 0.4f)
             ) {
                 Row(
                     modifier = Modifier.padding(16.dp),
@@ -124,7 +128,7 @@ fun ExtrasScreen() {
                         Text(
                             text = "Select a target app, enable scripts and launch.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -164,7 +168,7 @@ fun ExtrasScreen() {
                 onClick  = { viewModel.launch() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled  = !isLoading && isFridaInjectInstalled,
-                colors   = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
+                colors   = accentButtonColors()
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
@@ -205,7 +209,7 @@ private fun EnvironmentCard(
     onRefresh: () -> Unit,
     onDownload: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -255,7 +259,7 @@ private fun EnvironmentCard(
 private fun EnvRow(label: String, value: String, isActive: Boolean) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodyMedium)
-        Text(value, fontWeight = FontWeight.Bold, color = if (isActive) Color(0xFF4CAF50) else Color(0xFFF44336))
+        Text(value, fontWeight = FontWeight.Bold, color = FridagateTheme.colors.status(isActive))
     }
 }
 
@@ -266,7 +270,7 @@ private fun TargetPackageCard(
     enabled: Boolean,
     onSelect: (String) -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Target App", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
             AppPicker(apps = apps, selected = selected, enabled = enabled, onSelect = onSelect)
@@ -287,7 +291,7 @@ private fun ScriptsCard(
     onImport: () -> Unit,
     onDelete: (ScriptUtils.BypassScript) -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -355,7 +359,7 @@ private fun ScriptRow(
                     Icon(Icons.Default.Delete, contentDescription = "Delete ${script.name}")
                 }
             }
-            Switch(checked = enabled, onCheckedChange = { onToggle() }, enabled = !isLoading)
+            Switch(checked = enabled, onCheckedChange = { onToggle() }, enabled = !isLoading, colors = accentSwitchColors())
         }
 
         // View script link
@@ -373,12 +377,12 @@ private fun ScriptRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 100.dp, max = 280.dp)
-                    .background(Color(0xFF1A1A1A), MaterialTheme.shapes.small)
+                    .background(TerminalColors.background, MaterialTheme.shapes.small)
                     .padding(10.dp)
             ) {
                 LazyColumn {
                     items(lines) { line ->
-                        Text(line, color = Color(0xFFFFD700), fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 15.sp)
+                        Text(line, color = TerminalColors.code, fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 15.sp)
                     }
                 }
             }

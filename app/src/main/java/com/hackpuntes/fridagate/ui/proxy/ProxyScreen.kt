@@ -8,7 +8,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -19,6 +18,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hackpuntes.fridagate.ui.components.AppPicker
 import com.hackpuntes.fridagate.ui.components.LoadingOverlay
 import com.hackpuntes.fridagate.ui.components.LogPanel
+import com.hackpuntes.fridagate.ui.components.PanelCard
+import com.hackpuntes.fridagate.ui.theme.FridagateTheme
+import com.hackpuntes.fridagate.ui.theme.accentButtonColors
+import com.hackpuntes.fridagate.ui.theme.accentSwitchColors
 import com.hackpuntes.fridagate.utils.InputValidator
 import com.hackpuntes.fridagate.utils.InstalledApps
 import com.hackpuntes.fridagate.utils.ProxyTool
@@ -160,7 +163,7 @@ private fun ConnectionSettingsCard(
     onHttpsPortChange: (String) -> Unit,
     onTestConnection: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -215,15 +218,16 @@ private fun ConnectionSettingsCard(
                 // Show the result of the last connection test
                 // null = not tested yet, true = reachable, false = unreachable
                 val (statusText, statusColor) = when (isBurpReachable) {
-                    null  -> "Not tested" to Color.Gray
-                    true  -> "● ${tool.label} reachable" to Color(0xFF4CAF50)
-                    false -> "● ${tool.label} unreachable" to Color(0xFFF44336)
+                    null  -> "Not tested" to MaterialTheme.colorScheme.onSurfaceVariant
+                    true  -> "● ${tool.label} reachable" to FridagateTheme.colors.accentText
+                    false -> "● ${tool.label} unreachable" to FridagateTheme.colors.danger
                 }
                 Text(text = statusText, color = statusColor, fontWeight = FontWeight.Medium)
 
                 Button(
                     onClick = onTestConnection,
-                    enabled = !isLoading
+                    enabled = !isLoading,
+                    colors = accentButtonColors()
                 ) { Text("Test") }
             }
         }
@@ -267,7 +271,7 @@ private fun ProxyMethodsCard(
     onToggleIptables: (Boolean) -> Unit,
     onToggleSystemProxy: (Boolean) -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -305,14 +309,14 @@ private fun ProxyMethodsCard(
                 val destination = listOfNotNull(activeRedirect.http, activeRedirect.https).distinct().joinToString(" and ")
                 Text(
                     text = "● Redirecting ${if (app.isEmpty()) "every app" else "only $name"} to $destination",
-                    color = Color(0xFF4CAF50),
+                    color = FridagateTheme.colors.accentText,
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium
                 )
                 if (activeRedirect.http to activeRedirect.https != expectedRedirect) {
                     Text(
                         text = "The address above has changed: turn the proxy off and on to use it.",
-                        color = Color(0xFFFFAA00),
+                        color = FridagateTheme.colors.warning,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -361,7 +365,8 @@ private fun ProxyToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            enabled = enabled
+            enabled = enabled,
+            colors = accentSwitchColors()
         )
     }
 }
@@ -383,7 +388,7 @@ private fun CertificateCard(
     isLoading: Boolean,
     onInstallCert: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    PanelCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -401,15 +406,16 @@ private fun CertificateCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             val (certText, certColor) = when (isCertInstalled) {
-                null  -> "Unknown (${tool.label} unreachable)" to Color.Gray
-                true  -> "● Trusted by the system" to Color(0xFF4CAF50)
-                false -> "● Not installed" to Color(0xFFF44336)
+                null  -> "Unknown (${tool.label} unreachable)" to MaterialTheme.colorScheme.onSurfaceVariant
+                true  -> "● Trusted by the system" to FridagateTheme.colors.accentText
+                false -> "● Not installed" to FridagateTheme.colors.danger
             }
             Text(text = certText, color = certColor, fontWeight = FontWeight.Medium)
             Button(
                 onClick = onInstallCert,
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !isLoading
+                enabled = !isLoading,
+                colors = accentButtonColors()
             ) {
                 Text("Install ${tool.label} CA Certificate")
             }
